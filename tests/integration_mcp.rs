@@ -524,3 +524,79 @@ fn test_mcp_launch_screenshot_and_eof_cleanup() {
     #[cfg(unix)]
     assert_pid_dead(pid);
 }
+
+#[tokio::test]
+async fn test_mcp_wait_until_timeout_exceeding_command_timeout_preserves_session() {
+    if !has_godot_available() {
+        eprintln!("skipping live wait_until test: no Godot 4 executable found");
+        return;
+    }
+    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
+        eprintln!("skipping live wait_until test: neither weston nor Xvfb found in PATH");
+        return;
+    }
+
+    let cfg = godot_runtime_mcp::config::AppConfig {
+        session: godot_runtime_mcp::config::SessionConfig {
+            command_timeout_ms: 500,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let manager = godot_runtime_mcp::session::SessionManager::new(Some(cfg));
+
+    let launch_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_launch",
+        json!({
+            "project_path": fixture_project_path(),
+            "auto_import": true,
+            "resolution": "1280x720",
+            "launch_timeout_ms": 30000
+        }),
+    )
+    .await;
+    assert!(!launch_out.is_error, "launch failed: {launch_out:?}");
+
+    // timeout_ms (800) > command_timeout_ms (500): must return bridge ERR_WAIT_TIMEOUT (-32020)
+    // rather than killing the session via outer RPC timeout.
+    let wait_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_wait_until",
+        json!({
+            "condition": "node_exists",
+            "node_path": "/root/DoesNotExistAtAll",
+            "timeout_ms": 800
+        }),
+    )
+    .await;
+    assert!(wait_out.is_error, "wait_until should return timeout error");
+    let wait_err: Value = serde_json::from_str(
+        wait_out.content[0]["text"]
+            .as_str()
+            .expect("error text content"),
+    )
+    .expect("structured JSON error");
+    assert_eq!(wait_err["error"], "bridge_rpc_error");
+    assert_eq!(wait_err["rpc_code"], -32020);
+
+    // Verify session is still alive and responsive after the wait timeout.
+    let sessions = manager.list_sessions().await;
+    assert_eq!(
+        sessions.len(),
+        1,
+        "session must stay alive after wait_until timeout"
+    );
+
+    let tree_out =
+        godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_get_ui_tree", json!({})).await;
+    assert!(
+        !tree_out.is_error,
+        "session should still respond after wait_until timeout: {tree_out:?}"
+    );
+
+    let stop_out =
+        godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_stop", json!({ "all": true })).await;
+    assert!(!stop_out.is_error, "godot_stop failed: {stop_out:?}");
+    assert!(manager.list_sessions().await.is_empty());
+}

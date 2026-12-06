@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,9 @@ const DEFAULT_SETTLE_FRAMES: i64 = 1;
 const DEFAULT_LOG_LIMIT: usize = 200;
 const DEFAULT_SCROLL_STEPS: i64 = 3;
 const DEFAULT_DRAG_STEPS: i64 = 8;
-const DEFAULT_WAIT_TIMEOUT_MS: i64 = 5000;
+const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5_000;
+const MAX_WAIT_TIMEOUT_MS: u64 = 600_000;
+const WAIT_RPC_BUFFER_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallOutput {
@@ -499,7 +502,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Timeout in milliseconds (default 5000)."
+                        "maximum": 600000,
+                        "description": "Timeout in milliseconds (default 5000, max 600000)."
                     }
                 },
                 "required": ["condition"]
@@ -1118,7 +1122,12 @@ async fn handle_wait_until(manager: &SessionManager, map: Map<String, Value>) ->
         Ok(Some(t)) if t < 1 => {
             return ToolCallOutput::invalid_params("timeout_ms must be >= 1");
         }
-        Ok(Some(t)) => t,
+        Ok(Some(t)) if (t as u64) > MAX_WAIT_TIMEOUT_MS => {
+            return ToolCallOutput::invalid_params(format!(
+                "timeout_ms must be <= {MAX_WAIT_TIMEOUT_MS}"
+            ));
+        }
+        Ok(Some(t)) => t as u64,
         Ok(None) => DEFAULT_WAIT_TIMEOUT_MS,
         Err(out) => return out,
     };
@@ -1128,14 +1137,20 @@ async fn handle_wait_until(manager: &SessionManager, map: Map<String, Value>) ->
     bridge_params.insert("condition".to_string(), json!(condition));
     bridge_params.insert("timeout_ms".to_string(), json!(timeout_ms));
 
-    call_bridge_json(
-        manager,
-        session_id.as_deref(),
-        "wait_until",
-        Value::Object(bridge_params),
-        false,
-    )
-    .await
+    let rpc_timeout = Duration::from_millis(timeout_ms.saturating_add(WAIT_RPC_BUFFER_MS));
+    match manager
+        .call_bridge_with_timeout(
+            session_id.as_deref(),
+            "wait_until",
+            Value::Object(bridge_params),
+            false,
+            Some(rpc_timeout),
+        )
+        .await
+    {
+        Ok((result, _)) => ToolCallOutput::ok_json(result),
+        Err(err) => ToolCallOutput::from_mcp_error(&err),
+    }
 }
 
 async fn handle_get_property(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
@@ -1455,5 +1470,24 @@ mod tests {
         )
         .await;
         assert!(bad_call.is_error);
+
+        let wait_too_small = dispatch_tool(
+            &manager,
+            "godot_wait_until",
+            json!({ "condition": "frames", "timeout_ms": 0 }),
+        )
+        .await;
+        assert!(wait_too_small.is_error);
+
+        let wait_too_large = dispatch_tool(
+            &manager,
+            "godot_wait_until",
+            json!({ "condition": "frames", "timeout_ms": 600_001 }),
+        )
+        .await;
+        assert!(wait_too_large.is_error);
+        let wait_err: Value =
+            serde_json::from_str(wait_too_large.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(wait_err["error"], "invalid_params");
     }
 }

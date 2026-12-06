@@ -647,6 +647,18 @@ impl SessionManager {
         params: Value,
         mutates_state: bool,
     ) -> Result<(Value, bool)> {
+        self.call_bridge_with_timeout(session_id, method, params, mutates_state, None)
+            .await
+    }
+
+    pub async fn call_bridge_with_timeout(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        mutates_state: bool,
+        timeout_override: Option<Duration>,
+    ) -> Result<(Value, bool)> {
         let (id, arc) = self.resolve_session_handle(session_id)?;
         let mut guard = arc.lock().await;
         let session = &mut *guard;
@@ -665,11 +677,11 @@ impl SessionManager {
             return Err(McpError::ProcessCrashed(diag));
         }
 
-        match session
-            .client
-            .call(method, params, session.command_timeout)
-            .await
-        {
+        let rpc_timeout = timeout_override
+            .map(|t| t.max(session.command_timeout))
+            .unwrap_or(session.command_timeout);
+
+        match session.client.call(method, params, rpc_timeout).await {
             Ok(mut result) => {
                 if mutates_state {
                     session.session_mutated = true;
