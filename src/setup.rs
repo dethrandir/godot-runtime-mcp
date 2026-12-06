@@ -376,18 +376,17 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn is_executable_in_dirs(bin: &str, dirs: &[PathBuf]) -> bool {
     dirs.iter().any(|dir| {
-        if is_executable_file(&dir.join(bin)) {
-            return true;
-        }
         #[cfg(windows)]
         {
-            for ext in ["exe", "cmd", "bat"] {
-                if is_executable_file(&dir.join(format!("{bin}.{ext}"))) {
-                    return true;
-                }
-            }
+            is_executable_file(&dir.join(bin))
+                || ["exe", "cmd", "bat"]
+                    .iter()
+                    .any(|ext| is_executable_file(&dir.join(format!("{bin}.{ext}"))))
         }
-        false
+        #[cfg(not(windows))]
+        {
+            is_executable_file(&dir.join(bin))
+        }
     })
 }
 
