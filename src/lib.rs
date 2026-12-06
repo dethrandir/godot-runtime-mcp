@@ -1,5 +1,7 @@
 pub mod config;
+pub mod display;
 pub mod error;
+pub mod session;
 
 pub use config::{
     default_config_path, discover_godot_executables, load_config, resolve_godot_executable,
