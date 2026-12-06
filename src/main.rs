@@ -286,7 +286,7 @@ fn run_setup(args: SetupArgs) -> Result<(), String> {
 
     if args.list {
         println!(
-            "{:<12} {:<14} {:<10} {:<22} PATH",
+            "{:<16} {:<16} {:<10} {:<22} PATH",
             "ID", "AGENT", "STATUS", "FORMAT"
         );
         for target in known_agents() {
@@ -299,13 +299,17 @@ fn run_setup(args: SetupArgs) -> Result<(), String> {
                 godot_runtime_mcp::setup::ConfigFormat::Json => "json",
                 godot_runtime_mcp::setup::ConfigFormat::Toml => "toml",
             };
+            let display_path = home_dir
+                .as_deref()
+                .map(|h| resolve_agent_config_path(target, h).display().to_string())
+                .unwrap_or_else(|| format!("~/{}", target.config_rel_path));
             println!(
-                "{:<12} {:<14} {:<10} {:<22} ~/{}",
+                "{:<16} {:<16} {:<10} {:<22} {}",
                 target.id,
                 target.display_name,
                 status,
                 format!("{fmt}:{}", target.root_key),
-                target.config_rel_path
+                display_path
             );
         }
         return Ok(());

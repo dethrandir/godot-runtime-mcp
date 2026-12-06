@@ -9,23 +9,53 @@ Zero-focus-steal virtual-display supervisor and [Model Context Protocol (MCP)](h
 - **Zero focus steal:** Spawns Godot inside an isolated `linux-weston-gl` (hardware Vulkan / OpenGL3) or `linux-xvfb` (Mesa `software_gl` / Lavapipe `software_vulkan`) session with host `DISPLAY`, `WAYLAND_DISPLAY`, and `WAYLAND_SOCKET` scrubbed.
 - **Warm compositor reuse:** `godot_reload` with `hard_restart: true` restarts Godot against the warm virtual display without tearing down Weston/Xvfb. Weston headless launches with `--backend=headless --renderer=gl --idle-time=0 --no-config` (default `desktop-shell`; `--shell=kiosk` is intentionally avoided because Weston 14.0.2's `kiosk-shell.so` segfaults when a second Wayland client connects on warm restarts).
 - **16 MCP tools over stdio:** Full session lifecycle, Control UI tree inspection, 4-check layout auditing, cropped/full PNG screenshots, incremental cursor-based log reading, real input injection, deterministic waits, property reads, and provenance-tagged method calls.
-- **Multi-agent `setup` & diagnostics:** Auto-discovers Godot 4, probes available display/renderer combinations (`init`, `probe`, `doctor`), and configures 12 coding agents non-destructively with `.bak` backups.
+- **Multi-agent `setup` & diagnostics:** Auto-discovers Godot 4, probes available display/renderer combinations (`init`, `probe`, `doctor`), and configures 17 coding agents (with JSONC support, OS-specific paths, env overrides, and `.bak` backups).
+
+## Quickstart
+
+### One-line install (recommended)
+
+**Linux / macOS (`curl`):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dethrandir/godot-runtime-mcp/main/install.sh | sh
+```
+
+**Linux / macOS (`wget`):**
+
+```bash
+wget -qO- https://raw.githubusercontent.com/dethrandir/godot-runtime-mcp/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/dethrandir/godot-runtime-mcp/main/install.ps1 | iex
+```
+
+The installer automates four steps:
+1. Installs the `godot-runtime-mcp` binary (from GitHub Releases when available, or `cargo install --git https://github.com/dethrandir/godot-runtime-mcp --locked` fallback).
+2. Runs `godot-runtime-mcp init --non-interactive --skip-setup` to discover Godot 4 and probe virtual display backends (non-fatal if Godot is not installed yet).
+3. Runs `godot-runtime-mcp setup --all` to configure all 17 supported coding agents non-destructively.
+4. Installs the companion agent skill via `npx -y skills add dethrandir/godot-runtime-mcp -y` when `npx` is available.
+
+Pass installer flags with `sh -s -- --dry-run` (supports `--no-init`, `--no-setup`, `--no-skill`, `--from-source`, `--agents <csv>`, `--dry-run`). If you install a new coding agent later, re-run `godot-runtime-mcp setup --all` (or `npx add-mcp` for additional MCP clients).
 
 ## Installation
 
 ### Prerequisites
 
-- **Rust toolchain** (1.75+ / 2021 edition)
 - **Godot 4** binary (4.x)
+- **Rust toolchain** (1.75+ / 2021 edition, only required when building from source or if no prebuilt release exists for your platform)
 - **Linux virtual display dependencies:**
   - Fedora / RHEL: `sudo dnf install weston xorg-x11-server-Xvfb mesa-vulkan-drivers`
   - Debian / Ubuntu: `sudo apt install weston xvfb mesa-vulkan-drivers`
   - Arch: `sudo pacman -S weston xorg-server-xvfb vulkan-icd-loader vulkan-swrast`
 
-### Build & Install
+### Build from Source
 
 ```bash
-cargo install --git https://github.com/dethrandir/godot-runtime-mcp
+cargo install --git https://github.com/dethrandir/godot-runtime-mcp --locked
 ```
 
 Or build from a local checkout:
@@ -36,16 +66,11 @@ cd godot-runtime-mcp
 cargo build --release
 ```
 
-### Quickstart
+Then initialize and verify your environment:
 
 ```bash
-# 1. Discover Godot, smoke-probe display backends, save config.toml, and configure detected agents
 godot-runtime-mcp init
-
-# 2. Verify environment readiness anytime
 godot-runtime-mcp doctor
-
-# 3. Install the companion agent skill (recommended)
 npx skills add dethrandir/godot-runtime-mcp
 ```
 
@@ -63,22 +88,27 @@ Configuration is stored in your user config directory (typically `~/.config/godo
 
 ### Supported Coding Agents (`setup`)
 
-`godot-runtime-mcp setup` preserves existing sibling MCP servers and top-level keys, writes a `.bak` backup before editing, and supports `--dry-run` and `--uninstall`.
+`godot-runtime-mcp setup` preserves existing sibling MCP servers and top-level keys, parses JSONC (comments and trailing commas) and empty 0-byte config files cleanly, detects agents via config directories or CLI binaries on `PATH`, writes a `.bak` backup before editing, and supports `--dry-run` and `--uninstall`.
 
-| Agent ID | Display Name | Config Path (under `~`) | Format / Root Key |
-| --- | --- | --- | --- |
-| `claude` | Claude Code | `.claude.json` | `json:mcpServers` |
-| `codex` | Codex | `.codex/config.toml` | `toml:mcp_servers` |
-| `opencode` | OpenCode | `.config/opencode/opencode.json` | `json:mcp` |
-| `antigravity` | Antigravity | `.gemini/antigravity/mcp_config.json` | `json:mcpServers` |
-| `gemini` | Gemini CLI | `.gemini/settings.json` | `json:mcpServers` |
-| `cursor` | Cursor | `.cursor/mcp.json` | `json:mcpServers` |
-| `vscode` | VS Code | `.config/Code/User/mcp.json` | `json:servers` |
-| `cline` | Cline | `.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | `json:mcpServers` |
-| `windsurf` | Windsurf | `.codeium/windsurf/mcp_config.json` | `json:mcpServers` |
-| `zed` | Zed | `.config/zed/settings.json` | `json:context_servers` |
-| `pi` | Pi | `.pi/agent/mcp.json` | `json:mcpServers` |
-| `omp` | OMP | `.omp/mcp.json` | `json:mcpServers` |
+| Agent ID | Display Name | Default Config Path (under `~`) | Format / Root Key | Env Override / Notes |
+| --- | --- | --- | --- | --- |
+| `claude` | Claude Code | `.claude.json` | `json:mcpServers` | `CLAUDE_CONFIG_DIR` |
+| `codex` | Codex | `.codex/config.toml` | `toml:mcp_servers` | `CODEX_HOME` |
+| `opencode` | OpenCode | `.config/opencode/opencode.json` | `json:mcp` | `OPENCODE_CONFIG_DIR`, `XDG_CONFIG_HOME`; prefers `opencode.jsonc` when present |
+| `antigravity` | Antigravity | `.gemini/antigravity/mcp_config.json` | `json:mcpServers` | — |
+| `antigravity-cli` | Antigravity CLI | `.gemini/config/mcp_config.json` | `json:mcpServers` | CLI binary: `agy` |
+| `gemini` | Gemini CLI | `.gemini/settings.json` | `json:mcpServers` | `GEMINI_CLI_HOME` |
+| `cursor` | Cursor | `.cursor/mcp.json` | `json:mcpServers` | — |
+| `vscode` | VS Code | `.config/Code/User/mcp.json` | `json:servers` | OS-specific (`%APPDATA%\Code\User`, `~/Library/Application Support/Code/User`, `$XDG_CONFIG_HOME/Code/User`) |
+| `cline` | Cline | `.config/Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json` | `json:mcpServers` | Uses OS-specific VS Code User directory |
+| `windsurf` | Windsurf | `.codeium/windsurf/mcp_config.json` | `json:mcpServers` | — |
+| `zed` | Zed | `.config/zed/settings.json` | `json:context_servers` | `XDG_CONFIG_HOME` on Linux |
+| `pi` | Pi | `.pi/agent/mcp.json` | `json:mcpServers` | — |
+| `omp` | OMP | `.omp/mcp.json` | `json:mcpServers` | — |
+| `kiro` | Kiro | `.kiro/settings/mcp.json` | `json:mcpServers` | `KIRO_HOME` |
+| `qwen` | Qwen Code | `.qwen/settings.json` | `json:mcpServers` | `QWEN_HOME` |
+| `copilot-cli` | Copilot CLI | `.copilot/mcp-config.json` | `json:mcpServers` | `COPILOT_HOME` |
+| `zcode` | ZCode | `.zcode/cli/config.json` | `json:mcp.servers` | Nested `mcp.servers.<name>` + sets `features.mcp = true` on install |
 
 ## MCP Tool Reference (16 Tools)
 

@@ -152,11 +152,14 @@ fn test_cli_setup_list_dry_run_install_and_uninstall_isolated_home() {
     let initial_claude_str = serde_json::to_string_pretty(&initial_claude).unwrap();
     std::fs::write(&claude_path, &initial_claude_str).unwrap();
 
-    // --list prints all 12 agent IDs
+    // --list prints all 17 agent IDs
     let list_out = Command::new(bin_path())
         .args(["setup", "--list"])
         .env("HOME", fake_home.path())
         .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env_remove("OPENCODE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .output()
         .expect("setup --list should run");
     assert!(list_out.status.success());
@@ -181,6 +184,9 @@ fn test_cli_setup_list_dry_run_install_and_uninstall_isolated_home() {
         ])
         .env("HOME", fake_home.path())
         .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env_remove("OPENCODE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .output()
         .expect("setup --dry-run should run");
     assert!(
@@ -210,6 +216,9 @@ fn test_cli_setup_list_dry_run_install_and_uninstall_isolated_home() {
         ])
         .env("HOME", fake_home.path())
         .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env_remove("OPENCODE_CONFIG_DIR")
+        .env_remove("CODEX_HOME")
+        .env_remove("CLAUDE_CONFIG_DIR")
         .output()
         .expect("setup install should run");
     assert!(

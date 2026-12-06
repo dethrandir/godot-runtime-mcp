@@ -427,16 +427,12 @@ fn is_wsi_or_surface_error(err: &McpError) -> bool {
             let lower = msg.to_ascii_lowercase();
             // If weston or Xvfb itself could not be spawned or crashed at startup,
             // retrying different gpu_index values will not help.
-            if lower.contains("failed to spawn weston")
+            !(lower.contains("failed to spawn weston")
                 || lower.contains("weston exited early")
                 || lower.contains("timed out waiting for weston")
                 || lower.contains("weston did not create ready socket")
                 || lower.contains("failed to spawn xvfb")
-                || lower.contains("xvfb exited early")
-            {
-                return false;
-            }
-            true
+                || lower.contains("xvfb exited early"))
         }
         _ => false,
     }
