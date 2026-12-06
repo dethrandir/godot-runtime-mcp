@@ -1,0 +1,9 @@
+pub mod config;
+pub mod error;
+
+pub use config::{
+    default_config_path, discover_godot_executables, load_config, resolve_godot_executable,
+    save_config, AppConfig, BackendKind, DiscoveredGodot, DisplayConfig, GodotConfig, RendererMode,
+    Resolution, SessionConfig,
+};
+pub use error::{McpError, Result};

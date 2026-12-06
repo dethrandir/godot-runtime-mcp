@@ -1,0 +1,4 @@
+/target
+/.superpowers/
+*.bak
+tests/fixtures/**/.godot/
