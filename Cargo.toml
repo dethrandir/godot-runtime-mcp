@@ -1,6 +1,6 @@
 [package]
 name = "godot-runtime-mcp"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Zero-focus-steal virtual-display supervisor and MCP server for Godot 4 runtime automation"

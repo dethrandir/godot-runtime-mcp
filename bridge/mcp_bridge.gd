@@ -410,15 +410,32 @@ func _control_logical_rect(c: Control) -> Rect2:
 
 
 func _control_screen_rect(c: Control) -> Rect2:
-	var xform: Transform2D = c.get_screen_transform()
-	xform.origin -= Vector2(root.position)
+	# CanvasItem.get_screen_transform() does NOT include Viewport/Window
+	# content_scale ("canvas_items") stretch transforms. Compose each owning
+	# Viewport's get_final_transform() up to root so screen_rect matches
+	# root window/PNG pixels and Input.parse_input_event() coordinates.
+	var xform: Transform2D = c.get_global_transform_with_canvas()
+	var vp: Viewport = c.get_viewport()
+	while vp != null:
+		xform = vp.get_final_transform() * xform
+		if vp == root:
+			break
+		var parent_node: Node = vp.get_parent()
+		if parent_node is SubViewportContainer:
+			var svc: SubViewportContainer = parent_node
+			var vp_size: Vector2 = vp.get_visible_rect().size
+			if vp_size.x > 0.0 and vp_size.y > 0.0:
+				var scale_vec := Vector2(svc.size.x / vp_size.x, svc.size.y / vp_size.y)
+				xform = Transform2D.IDENTITY.scaled(scale_vec) * xform
+			xform = svc.get_global_transform_with_canvas() * xform
+			vp = svc.get_viewport()
+		else:
+			break
 	return _transform_rect_aabb(xform, Rect2(Vector2.ZERO, c.size))
 
 
 func _logical_to_screen_point(pt: Vector2) -> Vector2:
-	var xform: Transform2D = root.get_screen_transform()
-	xform.origin -= Vector2(root.position)
-	return xform * pt
+	return root.get_final_transform() * pt
 
 
 func _rect_to_array(r: Rect2) -> Array[float]:
@@ -663,6 +680,7 @@ func _ensure_scrolled_into_view(c: Control) -> void:
 	scroll_ancestors.reverse()
 	for sc in scroll_ancestors:
 		sc.ensure_control_visible(c)
+	await process_frame
 	await process_frame
 
 

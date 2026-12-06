@@ -649,6 +649,125 @@ async fn test_auto_import_false_warns_when_dot_godot_missing() {
     assert!(manager.list_sessions().await.is_empty());
 }
 
+#[tokio::test]
+async fn test_canvas_items_stretch_scales_screen_rect_and_clicks_accurately() {
+    if !has_godot_available() {
+        eprintln!("skipping stretched-coordinate test: no Godot 4 executable found");
+        return;
+    }
+    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
+        eprintln!("skipping stretched-coordinate test: neither weston nor Xvfb found in PATH");
+        return;
+    }
+
+    // sample_ui has project viewport 1280x720 with stretch mode "canvas_items".
+    // Launching at 1600x900 introduces a 1.25x stretch factor between logical and window pixels.
+    let manager = SessionManager::new(None);
+    let info = manager
+        .launch(LaunchOptions {
+            project_path: fixture_project_path(),
+            resolution: Resolution {
+                width: 1600,
+                height: 900,
+            },
+            auto_import: true,
+            launch_timeout_ms: 30_000,
+            ..LaunchOptions::default()
+        })
+        .await
+        .expect("launch at 1600x900 should succeed");
+
+    assert_eq!(info.window_size, [1600, 900]);
+    assert_eq!(info.viewport_size, [1280, 720]);
+
+    let (tree_res, _) = manager
+        .call_bridge(
+            Some(&info.session_id),
+            "get_ui_tree",
+            json!({ "root_path": "/root/Main", "only_visible": true }),
+            false,
+        )
+        .await
+        .expect("get_ui_tree should succeed");
+
+    fn find_node<'a>(node: &'a Value, name: &str) -> Option<&'a Value> {
+        if node.get("name").and_then(Value::as_str) == Some(name) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(Value::as_array)?
+            .iter()
+            .find_map(|child| find_node(child, name))
+    }
+
+    let action_btn = find_node(&tree_res["tree"], "ActionButton")
+        .expect("ActionButton should appear in UI tree");
+    let logical = action_btn["logical_rect"].as_array().unwrap();
+    let screen = action_btn["screen_rect"].as_array().unwrap();
+    let scale_x = screen[2].as_f64().unwrap() / logical[2].as_f64().unwrap();
+    let scale_y = screen[3].as_f64().unwrap() / logical[3].as_f64().unwrap();
+    assert!(
+        (scale_x - 1.25).abs() < 0.05 && (scale_y - 1.25).abs() < 0.05,
+        "expected ~1.25x canvas_items scale in screen_rect, got logical={logical:?} screen={screen:?}"
+    );
+
+    // Click ScrollBox Item 9 (located away from top-left origin so unscaled coordinates would miss)
+    // and ActionButton via selector to confirm scaled click coordinates hit cleanly.
+    let (click_res, _) = manager
+        .call_bridge(
+            Some(&info.session_id),
+            "click",
+            json!({ "node_path": "%ActionButton" }),
+            false,
+        )
+        .await
+        .expect("clicking %ActionButton under 1.25x stretch should succeed");
+    let clicked_pos = click_res["clicked_screen_pos"].as_array().unwrap();
+    let expected_cx = screen[0].as_f64().unwrap() + screen[2].as_f64().unwrap() * 0.5;
+    let expected_cy = screen[1].as_f64().unwrap() + screen[3].as_f64().unwrap() * 0.5;
+    assert!(
+        (clicked_pos[0].as_f64().unwrap() - expected_cx).abs() < 1.0
+            && (clicked_pos[1].as_f64().unwrap() - expected_cy).abs() < 1.0,
+        "clicked_screen_pos {clicked_pos:?} should match scaled screen_rect center ({expected_cx}, {expected_cy})"
+    );
+
+    let (status_prop, _) = manager
+        .call_bridge(
+            Some(&info.session_id),
+            "get_property",
+            json!({ "node_path": "/root/Main/MainLayout/StatusLabel", "property": "text" }),
+            false,
+        )
+        .await
+        .expect("get_property StatusLabel should succeed");
+    assert_eq!(status_prop["value"], "Count: 1");
+
+    // Also verify clicking an item in ScrollBox under 1.25x stretch hits and focuses it accurately.
+    let (item9_click, _) = manager
+        .call_bridge(
+            Some(&info.session_id),
+            "click",
+            json!({ "text": "Item 9" }),
+            false,
+        )
+        .await
+        .expect("clicking Item 9 under 1.25x stretch should succeed");
+    assert_eq!(
+        item9_click["focused_path"], "/root/Main/MainLayout/ScrollBox/ScrollList/Item9",
+        "item9_click={item9_click}"
+    );
+
+    // Verify clean layout audit still passes with 0 false positives under 1.25x stretch.
+    let (audit_res, _) = manager
+        .call_bridge(Some(&info.session_id), "audit_layout", json!({}), false)
+        .await
+        .expect("audit_layout should succeed");
+    assert_eq!(audit_res["summary"]["total"], 0);
+
+    manager.shutdown_all().await;
+    assert!(manager.list_sessions().await.is_empty());
+}
+
 fn copy_dir_without_dot_godot(src: &Path, dst: &Path) {
     std::fs::create_dir_all(dst).unwrap();
     for entry in std::fs::read_dir(src).unwrap() {
