@@ -195,11 +195,10 @@ fn process_group_exists(pgid: i32) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_managed_child_terminates_process_group_without_orphans() {
         let mut cmd = tokio::process::Command::new("sh");
@@ -227,7 +226,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_managed_child_cleans_up_orphans_when_leader_already_exited() {
         let mut cmd = tokio::process::Command::new("sh");
@@ -251,7 +249,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn test_managed_child_drop_kills_process_group() {
         let mut cmd = tokio::process::Command::new("sh");
