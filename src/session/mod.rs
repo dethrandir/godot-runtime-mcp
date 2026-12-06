@@ -554,6 +554,7 @@ impl SessionManager {
                 .await
             {
                 Ok(v) => v,
+                Err(err @ McpError::BridgeRpc { .. }) => return Err(err),
                 Err(err) => {
                     if let Some(crash_err) = check_or_handle_mid_session_failure(session, err).await
                     {
@@ -600,76 +601,10 @@ impl SessionManager {
         }
         session.drain_log_tasks().await;
 
-        if !session.backend.is_alive() {
-            let new_ctx = session.backend.start(&session.display_spec).await?;
-            session.launch_ctx = new_ctx;
-        }
-
-        if let Some(s) = scene {
-            session.requested_scene = Some(s);
-        }
-        let target_scene = session
-            .requested_scene
-            .clone()
-            .unwrap_or_else(|| session.hello.scene.clone());
-
-        let xdg_dirs = if session.isolated_user_dir {
-            Some(prepare_isolated_user_dirs(session.session_dir.path())?)
-        } else {
-            None
-        };
-
-        let listener = BridgeListener::bind().await?;
-        let cmd_spec = build_godot_command_spec(
-            &session.godot_executable,
-            &session.project_path,
-            &session.bridge_script_path,
-            session.resolution,
-            session.max_fps,
-            session.locale.as_deref(),
-            &session.extra_args,
-            listener.port(),
-            listener.token(),
-            Some(target_scene.as_str()),
-            xdg_dirs.as_ref(),
-        );
-
-        let mut godot_child = session
-            .backend
-            .spawn_godot(&cmd_spec, &session.launch_ctx)?;
-        let mut stdout_task = godot_child
-            .take_stdout()
-            .map(|out| session.logs.spawn_pipe_reader(out, LogStream::Stdout));
-        let mut stderr_task = godot_child
-            .take_stderr()
-            .map(|err| session.logs.spawn_pipe_reader(err, LogStream::Stderr));
-
-        match await_hello_or_exit(
-            listener,
-            &mut godot_child,
-            &mut session.backend,
-            &session.logs,
-            &mut stdout_task,
-            &mut stderr_task,
-            &session.launch_ctx,
-            session.launch_timeout,
-        )
-        .await
-        {
-            Ok((client, hello)) => {
-                session.godot_child = Some(godot_child);
-                session.stdout_task = stdout_task;
-                session.stderr_task = stderr_task;
-                session.client = client;
-                session.hello = hello;
-                session.session_mutated = false;
-                session.started_at = Instant::now();
-                Ok(session.to_info())
-            }
-            Err(
-                LaunchAttemptFailure::DisplayOrWsi { err, .. }
-                | LaunchAttemptFailure::ProjectOrEngineCrash(err),
-            ) => {
+        match hard_restart_session(session, scene).await {
+            Ok(info) => Ok(info),
+            Err(err) => {
+                let _ = session.backend.stop().await;
                 drop(guard);
                 self.remove_session_if_same(&id, &arc);
                 Err(err)
@@ -735,10 +670,11 @@ impl SessionManager {
             .call(method, params, session.command_timeout)
             .await
         {
-            Ok(result) => {
+            Ok(mut result) => {
                 if mutates_state {
                     session.session_mutated = true;
                 }
+                attach_evidence_class(method, mutates_state, &mut result);
                 Ok((result, session.session_mutated))
             }
             Err(err @ McpError::BridgeRpc { .. }) => Err(err),
@@ -843,6 +779,97 @@ enum LaunchAttemptFailure {
     ProjectOrEngineCrash(McpError),
 }
 
+async fn hard_restart_session(
+    session: &mut ManagedSession,
+    scene: Option<String>,
+) -> Result<SessionInfo> {
+    if !session.backend.is_alive() {
+        let new_ctx = session.backend.start(&session.display_spec).await?;
+        session.launch_ctx = new_ctx;
+    }
+
+    if let Some(s) = scene {
+        session.requested_scene = Some(s);
+    }
+    let target_scene = session
+        .requested_scene
+        .clone()
+        .unwrap_or_else(|| session.hello.scene.clone());
+
+    let xdg_dirs = if session.isolated_user_dir {
+        Some(prepare_isolated_user_dirs(session.session_dir.path())?)
+    } else {
+        None
+    };
+
+    let listener = BridgeListener::bind().await?;
+    let cmd_spec = build_godot_command_spec(
+        &session.godot_executable,
+        &session.project_path,
+        &session.bridge_script_path,
+        session.resolution,
+        session.max_fps,
+        session.locale.as_deref(),
+        &session.extra_args,
+        listener.port(),
+        listener.token(),
+        Some(target_scene.as_str()),
+        xdg_dirs.as_ref(),
+    );
+
+    let mut godot_child = session
+        .backend
+        .spawn_godot(&cmd_spec, &session.launch_ctx)?;
+    let mut stdout_task = godot_child
+        .take_stdout()
+        .map(|out| session.logs.spawn_pipe_reader(out, LogStream::Stdout));
+    let mut stderr_task = godot_child
+        .take_stderr()
+        .map(|err| session.logs.spawn_pipe_reader(err, LogStream::Stderr));
+
+    match await_hello_or_exit(
+        listener,
+        &mut godot_child,
+        &mut session.backend,
+        &session.logs,
+        &mut stdout_task,
+        &mut stderr_task,
+        &session.launch_ctx,
+        session.launch_timeout,
+    )
+    .await
+    {
+        Ok((client, hello)) => {
+            session.godot_child = Some(godot_child);
+            session.stdout_task = stdout_task;
+            session.stderr_task = stderr_task;
+            session.client = client;
+            session.hello = hello;
+            session.session_mutated = false;
+            session.started_at = Instant::now();
+            Ok(session.to_info())
+        }
+        Err(
+            LaunchAttemptFailure::DisplayOrWsi { err, .. }
+            | LaunchAttemptFailure::ProjectOrEngineCrash(err),
+        ) => Err(err),
+    }
+}
+
+fn attach_evidence_class(method: &str, mutates_state: bool, result: &mut Value) {
+    let evidence_class = if mutates_state || method == "call" {
+        "state_mutated"
+    } else if matches!(method, "click" | "type" | "key" | "scroll" | "drag") {
+        "gui_input"
+    } else {
+        "observed"
+    };
+    if let Some(obj) = result.as_object_mut() {
+        obj.entry("evidence_class")
+            .or_insert_with(|| Value::String(evidence_class.to_string()));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn await_hello_or_exit(
     listener: BridgeListener,
@@ -874,7 +901,16 @@ async fn await_hello_or_exit(
                         &compositor_stderr,
                     );
 
-                    if !compositor_alive || is_wsi_or_display_failure(logs, &compositor_stderr) {
+                    if matches!(err, McpError::BridgeAuth(_)) {
+                        Err(LaunchAttemptFailure::ProjectOrEngineCrash(
+                            McpError::BridgeAuth(diag),
+                        ))
+                    } else if has_project_or_script_error(logs) {
+                        Err(LaunchAttemptFailure::ProjectOrEngineCrash(
+                            McpError::ProcessCrashed(diag),
+                        ))
+                    } else if !compositor_alive || is_wsi_or_display_failure(logs, &compositor_stderr)
+                    {
                         Err(LaunchAttemptFailure::DisplayOrWsi {
                             reason: format!(
                                 "{} ({}) display/WSI failure: {err}",
@@ -882,10 +918,6 @@ async fn await_hello_or_exit(
                             ),
                             err: McpError::DisplayBackend(diag),
                         })
-                    } else if has_project_or_script_error(logs) {
-                        Err(LaunchAttemptFailure::ProjectOrEngineCrash(
-                            McpError::ProcessCrashed(diag),
-                        ))
                     } else {
                         Err(LaunchAttemptFailure::DisplayOrWsi {
                             reason: format!(
@@ -894,7 +926,6 @@ async fn await_hello_or_exit(
                             ),
                             err: match err {
                                 McpError::Timeout(_) => McpError::Timeout(diag),
-                                McpError::BridgeAuth(_) => McpError::BridgeAuth(diag),
                                 _ => McpError::ProcessCrashed(diag),
                             },
                         })
@@ -1274,13 +1305,16 @@ fn is_wsi_or_display_text(godot_logs: &str, compositor_stderr: &str) -> bool {
         "failed to initialize vulkan",
         "error creating vulkan",
         "unable to create vulkan",
+        "failed to create egl",
+        "failed to initialize egl",
         "failed to create wayland",
         "could not connect to wayland",
         "couldn't connect to wayland",
         "can't open display",
         "unable to open display",
         "couldn't open display",
-        "displayserver",
+        "unable to initialize displayserver",
+        "failed to initialize displayserver",
     ];
     if wsi_markers.iter().any(|m| lower.contains(m)) {
         return true;
@@ -1402,12 +1436,31 @@ mod tests {
             "ERROR: Failed to load scene resource: res://scenes/does_not_exist.tscn",
             ""
         ));
+        assert!(!is_wsi_or_display_text(
+            "SCRIPT ERROR: Invalid call on DisplayServer in user script",
+            ""
+        ));
         assert!(has_project_or_script_text(
             "ERROR: Failed to load scene resource: res://scenes/does_not_exist.tscn"
         ));
         assert!(has_project_or_script_text(
             "SCRIPT ERROR: Parse Error: Unexpected token"
         ));
+    }
+
+    #[test]
+    fn test_attach_evidence_class_tags_results() {
+        let mut click_val = json!({ "resolved_node_path": "/root/Main/Btn" });
+        attach_evidence_class("click", false, &mut click_val);
+        assert_eq!(click_val["evidence_class"], "gui_input");
+
+        let mut tree_val = json!({ "tree": {} });
+        attach_evidence_class("get_ui_tree", false, &mut tree_val);
+        assert_eq!(tree_val["evidence_class"], "observed");
+
+        let mut call_val = json!({ "result": null });
+        attach_evidence_class("call", true, &mut call_val);
+        assert_eq!(call_val["evidence_class"], "state_mutated");
     }
 
     #[test]

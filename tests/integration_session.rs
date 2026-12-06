@@ -238,6 +238,7 @@ async fn run_full_e2e_flow(backend_kind: BackendKind, renderer: RendererMode) {
         .await
         .expect("click %ActionButton should succeed");
     assert!(!mutated);
+    assert_eq!(click_res["evidence_class"], "gui_input");
     assert_eq!(
         click_res["resolved_node_path"],
         "/root/Main/MainLayout/ActionButton"
@@ -516,6 +517,26 @@ async fn run_full_e2e_flow(backend_kind: BackendKind, renderer: RendererMode) {
         .await
         .unwrap();
     assert_eq!(status_after_soft["value"], "Ready");
+
+    // Soft reload with an invalid scene returns BridgeRpc without killing the healthy session.
+    let bad_reload_err = manager
+        .reload(
+            Some(&session_id),
+            Some("res://scenes/does_not_exist.tscn".to_string()),
+            false,
+        )
+        .await
+        .expect_err("soft reload of missing scene should return BridgeRpc");
+    assert!(
+        matches!(bad_reload_err, McpError::BridgeRpc { .. }),
+        "expected BridgeRpc error on invalid soft reload, got {bad_reload_err:?}"
+    );
+    assert_eq!(manager.list_sessions().await.len(), 1);
+    let recovered = manager
+        .reload(Some(&session_id), None, false)
+        .await
+        .expect("session should remain alive and recover on valid reload");
+    assert!(recovered.session_mutated);
 
     let hard_reloaded = manager
         .reload(Some(&session_id), None, true)

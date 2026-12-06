@@ -46,24 +46,23 @@ impl LinuxWestonGlBackend {
         Self::default()
     }
 
-    async fn start_attempt(
+    async fn start_weston(
         &mut self,
         spec: &DisplaySpec,
         runtime_dir: &Path,
         socket_name: &str,
         socket_path: &Path,
         effective_renderer: RendererMode,
-        use_kiosk: bool,
-    ) -> std::result::Result<DisplayLaunchContext, WestonAttemptFailure> {
+    ) -> Result<DisplayLaunchContext> {
         let mut cmd = tokio::process::Command::new("weston");
+        // Use Weston's default desktop-shell rather than --shell=kiosk: Weston 14.0.2's
+        // kiosk-shell.so segfaults (SIGSEGV) when a second Wayland client connects after
+        // the first exits, breaking warm-compositor hard_restart reloads.
         cmd.arg("--backend=headless")
             .arg("--renderer=gl")
             .arg("--idle-time=0")
-            .arg("--no-config");
-        if use_kiosk {
-            cmd.arg("--shell=kiosk");
-        }
-        cmd.arg(format!("--width={}", spec.width))
+            .arg("--no-config")
+            .arg(format!("--width={}", spec.width))
             .arg(format!("--height={}", spec.height))
             .arg(format!("--socket={socket_name}"));
 
@@ -75,11 +74,8 @@ impl LinuxWestonGlBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let mut child = ManagedChild::spawn_isolated(cmd).map_err(|e| {
-            WestonAttemptFailure::Fatal(McpError::DisplayBackend(format!(
-                "failed to spawn weston: {e}"
-            )))
-        })?;
+        let mut child = ManagedChild::spawn_isolated(cmd)
+            .map_err(|e| McpError::DisplayBackend(format!("failed to spawn weston: {e}")))?;
 
         let stderr_task = child
             .take_stderr()
@@ -93,11 +89,8 @@ impl LinuxWestonGlBackend {
                         let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
                     }
                     let tail = self.stderr.tail_string();
-                    if should_retry_without_kiosk(use_kiosk, &tail) {
-                        return Err(WestonAttemptFailure::RetryWithoutKiosk);
-                    }
-                    return Err(WestonAttemptFailure::Fatal(McpError::DisplayBackend(
-                        format!("weston exited early ({status}): {tail}"),
+                    return Err(McpError::DisplayBackend(format!(
+                        "weston exited early ({status}): {tail}"
                     )));
                 }
                 Ok(None) => {}
@@ -106,7 +99,7 @@ impl LinuxWestonGlBackend {
                     if let Some(task) = stderr_task {
                         task.abort();
                     }
-                    return Err(WestonAttemptFailure::Fatal(e));
+                    return Err(e);
                 }
             }
 
@@ -119,8 +112,7 @@ impl LinuxWestonGlBackend {
                     socket_name,
                     effective_renderer,
                     spec.gpu_index,
-                )
-                .map_err(WestonAttemptFailure::Fatal);
+                );
             }
 
             if tokio::time::Instant::now() >= deadline {
@@ -129,25 +121,16 @@ impl LinuxWestonGlBackend {
                     let _ = tokio::time::timeout(Duration::from_millis(200), task).await;
                 }
                 let tail = self.stderr.tail_string();
-                return Err(WestonAttemptFailure::Fatal(McpError::DisplayBackend(
-                    format!(
-                        "weston did not create ready socket {} within {}s: {tail}",
-                        socket_path.display(),
-                        WESTON_READY_TIMEOUT.as_secs()
-                    ),
+                return Err(McpError::DisplayBackend(format!(
+                    "weston did not create ready socket {} within {}s: {tail}",
+                    socket_path.display(),
+                    WESTON_READY_TIMEOUT.as_secs()
                 )));
             }
 
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-#[allow(dead_code)]
-enum WestonAttemptFailure {
-    RetryWithoutKiosk,
-    Fatal(McpError),
 }
 
 #[cfg(target_os = "linux")]
@@ -188,42 +171,14 @@ impl DisplayBackend for LinuxWestonGlBackend {
         );
         let socket_path = runtime_dir.join(&socket_name);
 
-        // Use Weston's default desktop-shell rather than --shell=kiosk: Weston 14.0.2's
-        // kiosk-shell.so segfaults (SIGSEGV) when a second Wayland client connects after
-        // the first exits, which breaks warm-compositor hard_restart reloads.
-        match self
-            .start_attempt(
-                spec,
-                &runtime_dir,
-                &socket_name,
-                &socket_path,
-                effective_renderer,
-                false,
-            )
-            .await
-        {
-            Ok(ctx) => Ok(ctx),
-            Err(WestonAttemptFailure::RetryWithoutKiosk) => {
-                let _ = std::fs::remove_file(&socket_path);
-                self.stderr.clear();
-                self.start_attempt(
-                    spec,
-                    &runtime_dir,
-                    &socket_name,
-                    &socket_path,
-                    effective_renderer,
-                    false,
-                )
-                .await
-                .map_err(|err| match err {
-                    WestonAttemptFailure::Fatal(e) => e,
-                    WestonAttemptFailure::RetryWithoutKiosk => {
-                        McpError::DisplayBackend("weston kiosk fallback failed".into())
-                    }
-                })
-            }
-            Err(WestonAttemptFailure::Fatal(e)) => Err(e),
-        }
+        self.start_weston(
+            spec,
+            &runtime_dir,
+            &socket_name,
+            &socket_path,
+            effective_renderer,
+        )
+        .await
     }
 
     fn spawn_godot(
@@ -310,15 +265,6 @@ pub fn build_launch_context(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn should_retry_without_kiosk(use_kiosk: bool, stderr: &str) -> bool {
-    if !use_kiosk {
-        return false;
-    }
-    let lower = stderr.to_ascii_lowercase();
-    lower.contains("--shell") || lower.contains("kiosk")
-}
-
-#[cfg(target_os = "linux")]
 fn resolve_runtime_dir(session_dir: &Path) -> Result<PathBuf> {
     let existing = std::env::var_os("XDG_RUNTIME_DIR");
     resolve_runtime_dir_with(existing.as_deref(), session_dir)
@@ -383,26 +329,6 @@ mod tests {
         assert_eq!(resolved, dir.path().join("xdg-runtime"));
         let mode = std::fs::metadata(&resolved).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
-    }
-
-    #[test]
-    fn test_should_retry_without_kiosk() {
-        assert!(should_retry_without_kiosk(
-            true,
-            "fatal: failed to load kiosk shell"
-        ));
-        assert!(should_retry_without_kiosk(
-            true,
-            "unknown option: --shell=kiosk"
-        ));
-        assert!(!should_retry_without_kiosk(
-            false,
-            "fatal: failed to load kiosk shell"
-        ));
-        assert!(!should_retry_without_kiosk(
-            true,
-            "failed to initialize headless backend"
-        ));
     }
 
     #[test]
