@@ -258,13 +258,13 @@ if [ "$NO_SKILL" = "1" ]; then
     echo "Skipped (--no-skill)."
 elif [ "$DRY_RUN" = "1" ]; then
     if command -v npx >/dev/null 2>&1; then
-        echo "[dry-run] Would run: npx -y skills add $REPO -y"
+        echo "[dry-run] Would run: npx -y skills add $REPO -g -y"
     else
         echo "[dry-run] Optional: install Node.js/npx to run \`npx skills add $REPO\`"
     fi
 else
     if command -v npx >/dev/null 2>&1; then
-        if ! npx -y skills add "$REPO" -y; then
+        if ! npx -y skills add "$REPO" -g -y; then
             echo "Warning: \`npx skills add $REPO\` failed (offline or npm unavailable). You can retry later." >&2
         fi
     else

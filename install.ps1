@@ -174,7 +174,7 @@ if ($NoSkill) {
     Write-Host "Skipped (GODOT_MCP_NO_SKILL)."
 } elseif ($DryRun) {
     if (Get-Command npx -ErrorAction SilentlyContinue) {
-        Write-Host "[dry-run] Would run: npx -y skills add $Repo -y"
+        Write-Host "[dry-run] Would run: npx -y skills add $Repo -g -y"
     } else {
         Write-Host "[dry-run] Optional: install Node.js/npx to run ``npx skills add $Repo``"
     }
@@ -182,7 +182,7 @@ if ($NoSkill) {
     $NpxCmd = Get-Command npx -ErrorAction SilentlyContinue
     if ($NpxCmd) {
         try {
-            & $NpxCmd.Source -y skills add $Repo -y
+            & $NpxCmd.Source -y skills add $Repo -g -y
             if ($LASTEXITCODE -ne 0) {
                 Write-Warning "``npx skills add $Repo`` failed (exit $LASTEXITCODE). You can retry later."
             }
