@@ -1,0 +1,160 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scenes/main.gd" id="1_main"]
+
+[node name="Main" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_main")
+
+[node name="MainLayout" type="VBoxContainer" parent="."]
+layout_mode = 0
+offset_left = 24.0
+offset_top = 24.0
+offset_right = 384.0
+offset_bottom = 520.0
+theme_override_constants/separation = 8
+
+[node name="StatusLabel" type="Label" parent="MainLayout"]
+layout_mode = 2
+text = "Ready"
+
+[node name="ActionButton" type="Button" parent="MainLayout"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Increment"
+
+[node name="DisabledButton" type="Button" parent="MainLayout"]
+layout_mode = 2
+disabled = true
+text = "Disabled"
+
+[node name="DuplicateRow" type="HBoxContainer" parent="MainLayout"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="DupFirst" type="Button" parent="MainLayout/DuplicateRow"]
+layout_mode = 2
+text = "Dup"
+
+[node name="DupSecond" type="Button" parent="MainLayout/DuplicateRow"]
+layout_mode = 2
+text = "Dup"
+
+[node name="NameInput" type="LineEdit" parent="MainLayout"]
+layout_mode = 2
+placeholder_text = "Enter name"
+
+[node name="ScrollBox" type="ScrollContainer" parent="MainLayout"]
+custom_minimum_size = Vector2(240, 120)
+layout_mode = 2
+size_flags_horizontal = 0
+
+[node name="ScrollList" type="VBoxContainer" parent="MainLayout/ScrollBox"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/separation = 4
+
+[node name="Item0" type="Button" parent="MainLayout/ScrollBox/ScrollList"]
+layout_mode = 2
+text = "Item 0"
+
+[node name="Item1" type="Button" parent="MainLayout/ScrollBox/ScrollList"]
+layout_mode = 2
+text = "Item 1"
+
+[node name="Item2" type="Button" parent="MainLayout/ScrollBox/ScrollList"]
+layout_mode = 2
+text = "Item 2"
+
+[node name="Item3" type="Button" parent="MainLayout/ScrollBox/ScrollList"]
+layout_mode = 2
+text = "Item 3"
+
+[node name="Item4" type="Button" parent="MainLayout/ScrollBox/ScrollList"]
+layout_mode = 2
+text = "Item 4"
+
+[node name="Item5" type="Button" parent="MainLayout/ScrollBox/ScrollList"]
+layout_mode = 2
+text = "Item 5"
+
+[node name="Item6" type="Button" parent="MainLayout/ScrollBox/ScrollList"]
+layout_mode = 2
+text = "Item 6"
+
+[node name="Item7" type="Button" parent="MainLayout/ScrollBox/ScrollList"]
+layout_mode = 2
+text = "Item 7"
+
+[node name="Item8" type="Button" parent="MainLayout/ScrollBox/ScrollList"]
+layout_mode = 2
+text = "Item 8"
+
+[node name="Item9" type="Button" parent="MainLayout/ScrollBox/ScrollList"]
+layout_mode = 2
+text = "Item 9"
+
+[node name="ModalOverlay" type="ColorRect" parent="."]
+visible = false
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+color = Color(0, 0, 0, 0.5)
+
+[node name="DefectPanel" type="Control" parent="."]
+visible = false
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+
+[node name="OffscreenLabel" type="Label" parent="DefectPanel"]
+layout_mode = 0
+offset_left = 1250.0
+offset_top = 20.0
+offset_right = 1450.0
+offset_bottom = 50.0
+text = "Offscreen Label"
+
+[node name="OverlapA" type="Button" parent="DefectPanel"]
+layout_mode = 0
+offset_left = 400.0
+offset_top = 100.0
+offset_right = 500.0
+offset_bottom = 140.0
+text = "Overlap A"
+
+[node name="OverlapB" type="Button" parent="DefectPanel"]
+layout_mode = 0
+offset_left = 460.0
+offset_top = 120.0
+offset_right = 560.0
+offset_bottom = 160.0
+text = "Overlap B"
+
+[node name="ZeroSizeLabel" type="RichTextLabel" parent="DefectPanel"]
+layout_mode = 0
+offset_left = 400.0
+offset_top = 200.0
+offset_right = 400.0
+offset_bottom = 200.0
+
+[node name="ClippedLabel" type="Label" parent="DefectPanel"]
+layout_mode = 0
+offset_left = 400.0
+offset_top = 240.0
+offset_right = 430.0
+offset_bottom = 270.0
+text = "Very Long Clipped Text String"
+clip_text = true

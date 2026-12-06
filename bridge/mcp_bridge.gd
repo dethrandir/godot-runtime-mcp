@@ -1,0 +1,1864 @@
+extends SceneTree
+
+const ERR_PARSE: int = -32700
+const ERR_INVALID_REQUEST: int = -32600
+const ERR_METHOD_NOT_FOUND: int = -32601
+const ERR_INVALID_PARAMS: int = -32602
+const ERR_INTERNAL: int = -32603
+
+const ERR_NODE_NOT_FOUND: int = -32001
+const ERR_PROPERTY_NOT_FOUND: int = -32002
+const ERR_METHOD_MISSING: int = -32003
+const ERR_INVALID_NODE_TYPE: int = -32004
+const ERR_CAPTURE_FAILED: int = -32005
+const ERR_CROP_OUTSIDE: int = -32006
+const ERR_SAVE_FAILED: int = -32007
+
+const ERR_AMBIGUOUS_SELECTOR: int = -32010
+const ERR_NOT_VISIBLE: int = -32011
+const ERR_DISABLED: int = -32012
+const ERR_ZERO_SIZE: int = -32013
+const ERR_OCCLUDED: int = -32014
+
+const ERR_WAIT_TIMEOUT: int = -32020
+
+const OVERLAP_MIN_PX: float = 4.0
+const VIEWPORT_TOLERANCE_PX: float = 1.0
+
+var _peer: StreamPeerTCP = null
+var _connected: bool = false
+var _rx_bytes: PackedByteArray = PackedByteArray()
+var _queue: Array[Dictionary] = []
+var _busy: bool = false
+
+var _token: String = ""
+var _current_scene_path: String = ""
+var _bootstrap_warnings: Array[String] = []
+
+
+func _initialize() -> void:
+	call_deferred("_start")
+
+
+func _start() -> void:
+	if DisplayServer.get_name() == "headless":
+		push_error("mcp_bridge.gd cannot run with headless display driver")
+		quit(2)
+		return
+
+	var port_str: String = OS.get_environment("GODOT_RUNTIME_MCP_PORT").strip_edges()
+	var port: int = int(port_str) if port_str.is_valid_int() else 0
+	_token = OS.get_environment("GODOT_RUNTIME_MCP_TOKEN")
+	var env_scene: String = OS.get_environment("GODOT_RUNTIME_MCP_SCENE").strip_edges()
+
+	if port <= 0 or port > 65535:
+		push_error("GODOT_RUNTIME_MCP_PORT is missing or invalid: '%s'" % port_str)
+		quit(2)
+		return
+
+	if _token.is_empty():
+		push_error("GODOT_RUNTIME_MCP_TOKEN is missing or empty")
+		quit(2)
+		return
+
+	_bootstrap_autoloads()
+
+	var scene_path: String = env_scene
+	if scene_path.is_empty():
+		scene_path = str(ProjectSettings.get_setting("application/run/main_scene", ""))
+
+	if scene_path.is_empty():
+		push_error("No scene specified in GODOT_RUNTIME_MCP_SCENE or application/run/main_scene")
+		quit(2)
+		return
+
+	var load_err: String = _load_scene_sync(scene_path)
+	if not load_err.is_empty():
+		push_error(load_err)
+		quit(2)
+		return
+
+	# Let _ready() and initial layout pass execute before reporting sizes.
+	await process_frame
+
+	_peer = StreamPeerTCP.new()
+	var err: Error = _peer.connect_to_host("127.0.0.1", port)
+	if err != OK:
+		push_error("Failed to initiate TCP connection to 127.0.0.1:%d (error %d)" % [port, err])
+		quit(2)
+		return
+
+	var start_ms: int = Time.get_ticks_msec()
+	while Time.get_ticks_msec() - start_ms < 5000:
+		_peer.poll()
+		var status: StreamPeerTCP.Status = _peer.get_status()
+		if status == StreamPeerTCP.STATUS_CONNECTED:
+			break
+		if status == StreamPeerTCP.STATUS_ERROR or status == StreamPeerTCP.STATUS_NONE:
+			push_error("TCP connection to 127.0.0.1:%d failed (status %d)" % [port, status])
+			quit(2)
+			return
+		OS.delay_msec(10)
+
+	if _peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+		push_error("Timed out connecting to 127.0.0.1:%d" % port)
+		quit(2)
+		return
+
+	_peer.set_no_delay(true)
+	_connected = true
+
+	var version_info: Dictionary = Engine.get_version_info()
+	var gpu_name: String = RenderingServer.get_video_adapter_name()
+	var hello_params: Dictionary = {
+		"token": _token,
+		"godot_version": str(version_info.get("string", "")),
+		"display_driver": DisplayServer.get_name(),
+		"rendering_driver": RenderingServer.get_current_rendering_driver_name(),
+		"gpu_device": gpu_name if not gpu_name.is_empty() else null,
+		"viewport_size": _get_viewport_size(),
+		"window_size": _get_window_size(),
+		"scene": _current_scene_path,
+		"bootstrap_warnings": _bootstrap_warnings,
+	}
+	_send_json({
+		"jsonrpc": "2.0",
+		"method": "bridge/hello",
+		"params": hello_params,
+	})
+
+
+func _process(_delta: float) -> bool:
+	if not _connected or _peer == null:
+		return false
+
+	_peer.poll()
+	var status: StreamPeerTCP.Status = _peer.get_status()
+	if status == StreamPeerTCP.STATUS_ERROR or status == StreamPeerTCP.STATUS_NONE:
+		quit(0)
+		return true
+	if status != StreamPeerTCP.STATUS_CONNECTED:
+		return false
+
+	var avail: int = _peer.get_available_bytes()
+	while avail > 0:
+		var res: Array = _peer.get_partial_data(avail)
+		var read_err: int = int(res[0])
+		if read_err != OK:
+			quit(0)
+			return true
+		var chunk: PackedByteArray = res[1]
+		if chunk.is_empty():
+			break
+		_rx_bytes.append_array(chunk)
+		avail = _peer.get_available_bytes()
+
+	_drain_rx_lines()
+
+	if not _busy and not _queue.is_empty():
+		var next_req: Dictionary = _queue.pop_front()
+		_busy = true
+		_dispatch(next_req)
+
+	return false
+
+
+func _drain_rx_lines() -> void:
+	while true:
+		var nl_idx: int = _rx_bytes.find(10)
+		if nl_idx == -1:
+			break
+		var line_bytes: PackedByteArray = _rx_bytes.slice(0, nl_idx)
+		_rx_bytes = _rx_bytes.slice(nl_idx + 1)
+		var line: String = line_bytes.get_string_from_utf8().strip_edges(false, true)
+		if line.ends_with("\r"):
+			line = line.substr(0, line.length() - 1)
+		if line.is_empty():
+			continue
+
+		var parser := JSON.new()
+		var parse_err: Error = parser.parse(line)
+		if parse_err != OK:
+			_send_error(null, ERR_PARSE, "Invalid JSON: %s" % parser.get_error_message(), null)
+			continue
+		var data: Variant = parser.data
+		if not (data is Dictionary):
+			_send_error(null, ERR_INVALID_REQUEST, "JSON-RPC request must be an object", null)
+			continue
+		var req: Dictionary = data
+		_queue.append(req)
+
+
+func _dispatch(req: Dictionary) -> void:
+	var req_id: Variant = req.get("id", null)
+	if req_id is float and req_id == float(int(req_id)):
+		req_id = int(req_id)
+	var method: String = str(req.get("method", ""))
+	var raw_params: Variant = req.get("params", {})
+	var params: Dictionary = raw_params if raw_params is Dictionary else {}
+
+	if method.is_empty():
+		_send_error(req_id, ERR_INVALID_REQUEST, "Missing JSON-RPC method", null)
+		_busy = false
+		return
+
+	var outcome: Dictionary = {}
+	match method:
+		"get_ui_tree":
+			outcome = _handle_get_ui_tree(params)
+		"audit_layout":
+			outcome = _handle_audit_layout(params)
+		"screenshot":
+			outcome = await _handle_screenshot(params)
+		"click":
+			outcome = await _handle_click(params)
+		"type":
+			outcome = await _handle_type(params)
+		"key":
+			outcome = await _handle_key(params)
+		"scroll":
+			outcome = await _handle_scroll(params)
+		"drag":
+			outcome = await _handle_drag(params)
+		"wait_until":
+			outcome = await _handle_wait_until(params)
+		"get_property":
+			outcome = _handle_get_property(params)
+		"call":
+			outcome = await _handle_call(params)
+		"reload_scene":
+			outcome = await _handle_reload_scene(params)
+		"quit":
+			_send_result(req_id, {"ok": true})
+			_busy = false
+			quit(0)
+			return
+		_:
+			outcome = _err(ERR_METHOD_NOT_FOUND, "Unknown method: %s" % method)
+
+	if outcome.has("error"):
+		var err_obj: Dictionary = outcome["error"]
+		_send_error(
+			req_id,
+			int(err_obj.get("code", ERR_INTERNAL)),
+			str(err_obj.get("message", "Unknown error")),
+			err_obj.get("data", null)
+		)
+	else:
+		_send_result(req_id, outcome.get("result", {}))
+
+	_busy = false
+
+
+func _bootstrap_autoloads() -> void:
+	for prop in ProjectSettings.get_property_list():
+		if not (prop is Dictionary):
+			continue
+		var prop_dict: Dictionary = prop
+		var prop_name: String = str(prop_dict.get("name", ""))
+		if not prop_name.begins_with("autoload/"):
+			continue
+		var raw_val: Variant = ProjectSettings.get_setting(prop_name)
+		if not (raw_val is String):
+			continue
+		var val: String = raw_val
+		if not val.begins_with("*"):
+			continue
+
+		var autoload_name: String = prop_name.substr("autoload/".length())
+		var res_path: String = val.substr(1)
+		if root.get_node_or_null(NodePath(autoload_name)) != null:
+			continue
+
+		var res: Resource = ResourceLoader.load(res_path)
+		if res == null:
+			_bootstrap_warnings.append("Failed to load autoload '%s' from '%s'" % [autoload_name, res_path])
+			continue
+
+		if res is PackedScene:
+			var packed: PackedScene = res
+			var inst: Node = packed.instantiate()
+			if inst == null:
+				_bootstrap_warnings.append("Failed to instantiate autoload scene '%s' (%s)" % [autoload_name, res_path])
+				continue
+			inst.name = autoload_name
+			root.add_child(inst)
+		elif res is Script:
+			var scr: Script = res
+			if not scr.can_instantiate():
+				_bootstrap_warnings.append("Autoload '%s' (%s) cannot be instantiated (unsupported script)" % [autoload_name, res_path])
+				continue
+			var obj: Variant = scr.new()
+			if obj is Node:
+				var node: Node = obj
+				node.name = autoload_name
+				root.add_child(node)
+			else:
+				if obj is Object and not (obj is RefCounted):
+					(obj as Object).free()
+				_bootstrap_warnings.append("Autoload '%s' (%s) did not instantiate to a Node" % [autoload_name, res_path])
+		else:
+			_bootstrap_warnings.append("Autoload '%s' (%s) has unsupported resource type '%s'" % [autoload_name, res_path, res.get_class()])
+
+
+func _load_scene_sync(scene_path: String) -> String:
+	var res: Resource = ResourceLoader.load(scene_path)
+	if res == null:
+		return "Failed to load scene resource: %s" % scene_path
+	if not (res is PackedScene):
+		return "Resource is not a PackedScene: %s" % scene_path
+	var packed: PackedScene = res
+	var instance: Node = packed.instantiate()
+	if instance == null:
+		return "Failed to instantiate scene: %s" % scene_path
+	root.add_child(instance)
+	current_scene = instance
+	_current_scene_path = scene_path
+	return ""
+
+
+func _send_result(req_id: Variant, result: Variant) -> void:
+	_send_json({
+		"jsonrpc": "2.0",
+		"id": req_id,
+		"result": result,
+	})
+
+
+func _send_error(req_id: Variant, code: int, message: String, data: Variant) -> void:
+	var err_dict: Dictionary = {
+		"code": code,
+		"message": message,
+	}
+	if data != null:
+		err_dict["data"] = data
+	_send_json({
+		"jsonrpc": "2.0",
+		"id": req_id,
+		"error": err_dict,
+	})
+
+
+func _send_json(payload: Dictionary) -> void:
+	if _peer == null or _peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+		return
+	var line: String = JSON.stringify(payload) + "\n"
+	var bytes: PackedByteArray = line.to_utf8_buffer()
+	var offset: int = 0
+	var total: int = bytes.size()
+	while offset < total:
+		var slice: PackedByteArray = bytes.slice(offset)
+		var res: Array = _peer.put_partial_data(slice)
+		var err: int = int(res[0])
+		var sent: int = int(res[1])
+		if err != OK:
+			return
+		if sent == 0:
+			_peer.poll()
+			if _peer.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+				return
+			OS.delay_msec(1)
+		else:
+			offset += sent
+
+
+func _ok(result: Variant) -> Dictionary:
+	return {"result": result}
+
+
+func _err(code: int, message: String, data: Variant = null) -> Dictionary:
+	var d: Dictionary = {"code": code, "message": message}
+	if data != null:
+		d["data"] = data
+	return {"error": d}
+
+
+func _get_window_size() -> Array[int]:
+	var sz: Vector2i = root.size
+	if sz.x <= 0 or sz.y <= 0:
+		sz = DisplayServer.window_get_size()
+	return [sz.x, sz.y]
+
+
+func _get_viewport_size() -> Array[int]:
+	var vr: Rect2 = root.get_visible_rect()
+	return [int(round(vr.size.x)), int(round(vr.size.y))]
+
+
+func _get_focused_path() -> Variant:
+	var focused: Control = root.gui_get_focus_owner()
+	if focused != null and is_instance_valid(focused):
+		return str(focused.get_path())
+	return null
+
+
+func _transform_rect_aabb(xform: Transform2D, rect: Rect2) -> Rect2:
+	var p0: Vector2 = xform * rect.position
+	var p1: Vector2 = xform * Vector2(rect.position.x + rect.size.x, rect.position.y)
+	var p2: Vector2 = xform * Vector2(rect.position.x, rect.position.y + rect.size.y)
+	var p3: Vector2 = xform * rect.end
+	var min_x: float = minf(minf(p0.x, p1.x), minf(p2.x, p3.x))
+	var min_y: float = minf(minf(p0.y, p1.y), minf(p2.y, p3.y))
+	var max_x: float = maxf(maxf(p0.x, p1.x), maxf(p2.x, p3.x))
+	var max_y: float = maxf(maxf(p0.y, p1.y), maxf(p2.y, p3.y))
+	return Rect2(min_x, min_y, max_x - min_x, max_y - min_y)
+
+
+func _control_logical_rect(c: Control) -> Rect2:
+	var xform: Transform2D = c.get_global_transform_with_canvas()
+	return _transform_rect_aabb(xform, Rect2(Vector2.ZERO, c.size))
+
+
+func _control_screen_rect(c: Control) -> Rect2:
+	var xform: Transform2D = c.get_screen_transform()
+	xform.origin -= Vector2(root.position)
+	return _transform_rect_aabb(xform, Rect2(Vector2.ZERO, c.size))
+
+
+func _logical_to_screen_point(pt: Vector2) -> Vector2:
+	var xform: Transform2D = root.get_screen_transform()
+	xform.origin -= Vector2(root.position)
+	return xform * pt
+
+
+func _rect_to_array(r: Rect2) -> Array[float]:
+	return [
+		snappedf(r.position.x, 0.01),
+		snappedf(r.position.y, 0.01),
+		snappedf(r.size.x, 0.01),
+		snappedf(r.size.y, 0.01),
+	]
+
+
+func _is_node_visible_respecting_layers(node: Node) -> bool:
+	var cur: Node = node
+	while cur != null:
+		if cur is CanvasItem and not (cur as CanvasItem).visible:
+			return false
+		if cur is CanvasLayer and not (cur as CanvasLayer).visible:
+			return false
+		if cur == root:
+			break
+		cur = cur.get_parent()
+	if node is CanvasItem:
+		return (node as CanvasItem).is_visible_in_tree()
+	return true
+
+
+func _is_control_disabled(c: Control) -> bool:
+	if "disabled" in c:
+		return bool(c.get("disabled"))
+	if c is LineEdit:
+		return not (c as LineEdit).editable
+	if c is TextEdit:
+		return not (c as TextEdit).editable
+	return false
+
+
+func _is_interactive_control(c: Control) -> bool:
+	if (
+		c is BaseButton
+		or c is LineEdit
+		or c is TextEdit
+		or c is OptionButton
+		or c is SpinBox
+		or c is Slider
+		or c is TabBar
+		or c is ItemList
+		or c is Tree
+	):
+		return true
+	return c.mouse_filter != Control.MOUSE_FILTER_IGNORE and c.focus_mode != Control.FOCUS_NONE
+
+
+func _is_leaf_ui_control(c: Control) -> bool:
+	return (
+		c is BaseButton
+		or c is Label
+		or c is RichTextLabel
+		or c is LineEdit
+		or c is TextEdit
+		or c is SpinBox
+		or c is Range
+		or c is OptionButton
+		or c is TabBar
+		or c is ItemList
+		or c is Tree
+		or c is TextureRect
+	)
+
+
+func _is_leaf_interactive_or_text_control(c: Control) -> bool:
+	return (
+		c is BaseButton
+		or c is Label
+		or c is RichTextLabel
+		or c is LineEdit
+		or c is TextEdit
+		or c is SpinBox
+		or c is Range
+		or c is OptionButton
+		or c is TabBar
+		or c is ItemList
+		or c is Tree
+	)
+
+
+func _mouse_filter_name(mf: Control.MouseFilter) -> String:
+	match mf:
+		Control.MOUSE_FILTER_STOP:
+			return "stop"
+		Control.MOUSE_FILTER_PASS:
+			return "pass"
+		Control.MOUSE_FILTER_IGNORE:
+			return "ignore"
+		_:
+			return "unknown"
+
+
+func _extract_control_text(node: Node) -> String:
+	if node is RichTextLabel:
+		return (node as RichTextLabel).get_parsed_text()
+	if node is Label:
+		return (node as Label).text
+	if node is Button:
+		return (node as Button).text
+	if node is LineEdit:
+		return (node as LineEdit).text
+	if node is TextEdit:
+		return (node as TextEdit).text
+	if "text" in node:
+		var val: Variant = node.get("text")
+		if val is String:
+			return val
+	return ""
+
+
+func _has_text_property(node: Node) -> bool:
+	return (
+		node is RichTextLabel
+		or node is Label
+		or node is Button
+		or node is LineEdit
+		or node is TextEdit
+		or "text" in node
+	)
+
+
+func _find_node(path_str: String) -> Node:
+	if path_str.is_empty():
+		return null
+	if path_str.begins_with("%"):
+		if current_scene != null and is_instance_valid(current_scene):
+			var found: Node = current_scene.get_node_or_null(NodePath(path_str))
+			if found != null:
+				return found
+		var target_name: String = path_str.substr(1)
+		return _find_unique_name_recursive(root, target_name)
+
+	if path_str.begins_with("/root"):
+		return root.get_node_or_null(NodePath(path_str))
+
+	var from_root: Node = root.get_node_or_null(NodePath(path_str))
+	if from_root != null:
+		return from_root
+	if current_scene != null and is_instance_valid(current_scene):
+		return current_scene.get_node_or_null(NodePath(path_str))
+	return null
+
+
+func _find_unique_name_recursive(node: Node, target_name: String) -> Node:
+	if node.unique_name_in_owner and str(node.name) == target_name:
+		return node
+	for child in node.get_children():
+		var res: Node = _find_unique_name_recursive(child, target_name)
+		if res != null:
+			return res
+	return null
+
+
+func _collect_visible_controls(node: Node, out: Array[Control]) -> void:
+	if node is CanvasLayer and not (node as CanvasLayer).visible:
+		return
+	if node is CanvasItem and not (node as CanvasItem).visible:
+		return
+	if node is Control:
+		var c: Control = node
+		if c.is_visible_in_tree():
+			out.append(c)
+	for child in node.get_children():
+		_collect_visible_controls(child, out)
+
+
+func _resolve_control(params: Dictionary) -> Dictionary:
+	var has_path: bool = params.has("node_path") and params["node_path"] != null and not str(params["node_path"]).is_empty()
+	var has_text: bool = params.has("text") and params["text"] != null
+
+	if has_path:
+		var np: String = str(params["node_path"])
+		var node: Node = _find_node(np)
+		if node == null:
+			return _err(ERR_NODE_NOT_FOUND, "Node not found: %s" % np)
+		if not (node is Control):
+			return _err(ERR_INVALID_NODE_TYPE, "Node is not a Control: %s (%s)" % [np, node.get_class()])
+		return {"control": node}
+
+	if has_text:
+		var query: String = str(params["text"]).strip_edges()
+		var match_mode: String = str(params.get("text_match", "exact"))
+		if match_mode != "exact" and match_mode != "contains":
+			return _err(ERR_INVALID_PARAMS, "Invalid text_match '%s'; expected 'exact' or 'contains'" % match_mode)
+
+		var all_controls: Array[Control] = []
+		_collect_visible_controls(root, all_controls)
+		var matches: Array[Control] = []
+		for c in all_controls:
+			if not _has_text_property(c):
+				continue
+			var txt: String = _extract_control_text(c).strip_edges()
+			if match_mode == "exact":
+				if txt == query:
+					matches.append(c)
+			else:
+				if not query.is_empty() and txt.contains(query):
+					matches.append(c)
+
+		if matches.is_empty():
+			return _err(ERR_NODE_NOT_FOUND, "No visible Control matched text '%s' (%s)" % [query, match_mode])
+
+		if matches.size() > 1:
+			if params.has("match_index") and params["match_index"] != null:
+				var idx: int = int(params["match_index"])
+				if idx < 0 or idx >= matches.size():
+					return _err(ERR_INVALID_PARAMS, "match_index %d out of range (0..%d)" % [idx, matches.size() - 1])
+				return {"control": matches[idx]}
+			var candidates: Array[String] = []
+			var limit: int = mini(matches.size(), 10)
+			for i in range(limit):
+				candidates.append(str(matches[i].get_path()))
+			return _err(
+				ERR_AMBIGUOUS_SELECTOR,
+				"Ambiguous text selector '%s': matched %d controls" % [query, matches.size()],
+				{"candidates": candidates, "total_matches": matches.size()}
+			)
+
+		return {"control": matches[0]}
+
+	return _err(ERR_INVALID_PARAMS, "Missing selector: provide node_path or text")
+
+
+func _ensure_scrolled_into_view(c: Control) -> void:
+	var scroll_ancestors: Array[ScrollContainer] = []
+	var cur: Node = c.get_parent()
+	while cur != null:
+		if cur is ScrollContainer:
+			scroll_ancestors.append(cur as ScrollContainer)
+		if cur == root:
+			break
+		cur = cur.get_parent()
+
+	if scroll_ancestors.is_empty():
+		return
+
+	scroll_ancestors.reverse()
+	for sc in scroll_ancestors:
+		sc.ensure_control_visible(c)
+	await process_frame
+
+
+func _clipped_screen_rect(c: Control) -> Rect2:
+	var r: Rect2 = _control_screen_rect(c)
+	var cur: Node = c.get_parent()
+	while cur != null:
+		if cur is Control:
+			var p: Control = cur
+			if p is ScrollContainer or p.clip_contents:
+				r = r.intersection(_control_screen_rect(p))
+		if cur == root:
+			break
+		cur = cur.get_parent()
+	return r
+
+
+func _collect_draw_ordered_controls(
+	node: Node,
+	layer: int,
+	parent_z: int,
+	out: Array[Dictionary],
+	counter: Array[int]
+) -> void:
+	if node is CanvasLayer:
+		var cl: CanvasLayer = node
+		if not cl.visible:
+			return
+		layer = cl.layer
+		parent_z = 0
+	elif node is CanvasItem:
+		var ci: CanvasItem = node
+		if not ci.visible:
+			return
+		var eff_z: int = ci.z_index if not ci.z_as_relative else parent_z + ci.z_index
+		parent_z = eff_z
+		if ci is Control:
+			var c: Control = ci
+			if c.is_visible_in_tree():
+				var idx: int = counter[0]
+				counter[0] = idx + 1
+				out.append({
+					"control": c,
+					"layer": layer,
+					"z": eff_z,
+					"order": idx,
+				})
+
+	for child in node.get_children():
+		_collect_draw_ordered_controls(child, layer, parent_z, out, counter)
+
+
+func _is_ancestor_or_descendant(a: Node, b: Node) -> bool:
+	return a.is_ancestor_of(b) or b.is_ancestor_of(a)
+
+
+func _find_occluder(target: Control, screen_point: Vector2) -> Control:
+	var items: Array[Dictionary] = []
+	var counter: Array[int] = [0]
+	_collect_draw_ordered_controls(root, 0, 0, items, counter)
+	items.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		if int(a["layer"]) != int(b["layer"]):
+			return int(a["layer"]) < int(b["layer"])
+		if int(a["z"]) != int(b["z"]):
+			return int(a["z"]) < int(b["z"])
+		return int(a["order"]) < int(b["order"])
+	)
+
+	for i in range(items.size() - 1, -1, -1):
+		var c: Control = items[i]["control"]
+		if c == target:
+			return null
+		if _is_ancestor_or_descendant(c, target):
+			continue
+		if c.mouse_filter != Control.MOUSE_FILTER_STOP:
+			continue
+		var rect: Rect2 = _clipped_screen_rect(c)
+		if rect.size.x > 0.0 and rect.size.y > 0.0 and rect.has_point(screen_point):
+			return c
+	return null
+
+
+func _serialize_control(c: Control) -> Dictionary:
+	return {
+		"path": str(c.get_path()),
+		"name": str(c.name),
+		"class": c.get_class(),
+		"text": _extract_control_text(c),
+		"visible": c.is_visible_in_tree(),
+		"disabled": _is_control_disabled(c),
+		"focused": c.has_focus(),
+		"mouse_filter": _mouse_filter_name(c.mouse_filter),
+		"logical_rect": _rect_to_array(_control_logical_rect(c)),
+		"screen_rect": _rect_to_array(_control_screen_rect(c)),
+		"children": [],
+	}
+
+
+func _walk_ui_tree(
+	node: Node,
+	only_visible: bool,
+	interactive_only: bool,
+	depth: int,
+	max_depth: int
+) -> Array[Dictionary]:
+	var results: Array[Dictionary] = []
+	if depth > max_depth:
+		return results
+	if only_visible:
+		if node is CanvasLayer and not (node as CanvasLayer).visible:
+			return results
+		if node is CanvasItem and not (node as CanvasItem).visible:
+			return results
+
+	if node is Control:
+		var c: Control = node
+		if only_visible and not c.is_visible_in_tree():
+			return results
+
+		var child_entries: Array[Dictionary] = []
+		if depth < max_depth:
+			for child in c.get_children():
+				child_entries.append_array(_walk_ui_tree(child, only_visible, interactive_only, depth + 1, max_depth))
+
+		if interactive_only and not _is_interactive_control(c):
+			return child_entries
+
+		var entry: Dictionary = _serialize_control(c)
+		entry["children"] = child_entries
+		results.append(entry)
+		return results
+
+	for child in node.get_children():
+		results.append_array(_walk_ui_tree(child, only_visible, interactive_only, depth + 1, max_depth))
+	return results
+
+
+func _handle_get_ui_tree(params: Dictionary) -> Dictionary:
+	var root_path: String = str(params.get("root_path", "/root"))
+	var only_visible: bool = bool(params.get("only_visible", true))
+	var interactive_only: bool = bool(params.get("interactive_only", false))
+	var max_depth: int = int(params.get("max_depth", 12))
+
+	var root_node: Node = _find_node(root_path)
+	if root_node == null:
+		return _err(ERR_NODE_NOT_FOUND, "root_path not found: %s" % root_path)
+
+	var tree_val: Variant = null
+	if root_node is Control:
+		var entries: Array[Dictionary] = _walk_ui_tree(root_node, only_visible, interactive_only, 0, max_depth)
+		if entries.size() == 1:
+			tree_val = entries[0]
+		else:
+			tree_val = {
+				"path": str(root_node.get_path()),
+				"name": str(root_node.name),
+				"class": root_node.get_class(),
+				"visible": _is_node_visible_respecting_layers(root_node),
+				"children": entries,
+			}
+	else:
+		var child_entries: Array[Dictionary] = []
+		for child in root_node.get_children():
+			child_entries.append_array(_walk_ui_tree(child, only_visible, interactive_only, 1, max_depth))
+		tree_val = {
+			"path": str(root_node.get_path()),
+			"name": str(root_node.name),
+			"class": root_node.get_class(),
+			"visible": _is_node_visible_respecting_layers(root_node),
+			"children": child_entries,
+		}
+
+	return _ok({
+		"window_size": _get_window_size(),
+		"viewport_size": _get_viewport_size(),
+		"focused_path": _get_focused_path(),
+		"tree": tree_val,
+	})
+
+
+func _is_rect_in_viewport(r: Rect2, win_w: float, win_h: float) -> bool:
+	return (
+		r.position.x >= -VIEWPORT_TOLERANCE_PX
+		and r.position.y >= -VIEWPORT_TOLERANCE_PX
+		and r.end.x <= win_w + VIEWPORT_TOLERANCE_PX
+		and r.end.y <= win_h + VIEWPORT_TOLERANCE_PX
+	)
+
+
+func _has_in_bounds_clipping_ancestor(c: Control, win_w: float, win_h: float) -> bool:
+	var cur: Node = c.get_parent()
+	while cur != null:
+		if cur is Control:
+			var p: Control = cur
+			if p is ScrollContainer or p.clip_contents:
+				if _is_rect_in_viewport(_control_screen_rect(p), win_w, win_h):
+					return true
+		if cur == root:
+			break
+		cur = cur.get_parent()
+	return false
+
+
+func _detect_text_overflow(c: Control) -> String:
+	if c is Label:
+		var lbl: Label = c
+		if lbl.text.is_empty():
+			return ""
+		if lbl.autowrap_mode == TextServer.AUTOWRAP_OFF:
+			var font: Font = lbl.get_theme_font("font")
+			var font_size: int = lbl.get_theme_font_size("font_size")
+			var text_w: float = 0.0
+			if font != null:
+				text_w = font.get_string_size(lbl.text, HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size).x
+			var min_w: float = maxf(lbl.get_minimum_size().x, text_w)
+			if min_w > lbl.size.x + 1.0:
+				return "Label text width %.1fpx exceeds control width %.1fpx" % [min_w, lbl.size.x]
+		else:
+			if lbl.get_visible_line_count() < lbl.get_line_count():
+				return "Label wrapped text (%d lines) exceeds visible lines (%d)" % [lbl.get_line_count(), lbl.get_visible_line_count()]
+			if lbl.get_minimum_size().y > lbl.size.y + 1.0:
+				return "Label height %.1fpx exceeds control height %.1fpx" % [lbl.get_minimum_size().y, lbl.size.y]
+	elif c is Button:
+		var btn: Button = c
+		if btn.text.is_empty():
+			return ""
+		var font: Font = btn.get_theme_font("font")
+		var font_size: int = btn.get_theme_font_size("font_size")
+		var text_w: float = 0.0
+		if font != null:
+			text_w = font.get_string_size(btn.text, HORIZONTAL_ALIGNMENT_LEFT, -1.0, font_size).x
+		var min_w: float = maxf(btn.get_minimum_size().x, text_w)
+		if min_w > btn.size.x + 1.0:
+			return "Button text width %.1fpx exceeds control width %.1fpx" % [min_w, btn.size.x]
+	elif c is RichTextLabel:
+		var rtl: RichTextLabel = c
+		if rtl.text.is_empty():
+			return ""
+		if not rtl.scroll_active and rtl.get_content_height() > int(round(rtl.size.y)) + 1:
+			return "RichTextLabel content height %dpx exceeds control height %.1fpx" % [rtl.get_content_height(), rtl.size.y]
+	return ""
+
+
+func _handle_audit_layout(params: Dictionary) -> Dictionary:
+	var root_path: String = str(params.get("root_path", "/root"))
+	var root_node: Node = _find_node(root_path)
+	if root_node == null:
+		return _err(ERR_NODE_NOT_FOUND, "root_path not found: %s" % root_path)
+
+	var default_checks: Array[String] = ["out_of_viewport", "sibling_overlap", "zero_size_visible", "text_overflow"]
+	var enabled_checks: Dictionary = {}
+	if params.has("checks") and params["checks"] is Array:
+		for item in (params["checks"] as Array):
+			enabled_checks[str(item)] = true
+	else:
+		for chk in default_checks:
+			enabled_checks[chk] = true
+
+	var win_sz: Array[int] = _get_window_size()
+	var win_w: float = float(win_sz[0])
+	var win_h: float = float(win_sz[1])
+
+	var controls: Array[Control] = []
+	_collect_visible_controls(root_node, controls)
+
+	var issues: Array[Dictionary] = []
+	var by_type: Dictionary = {
+		"out_of_viewport": 0,
+		"sibling_overlap": 0,
+		"zero_size_visible": 0,
+		"text_overflow": 0,
+	}
+
+	var parent_groups: Dictionary = {}
+	for c in controls:
+		var srect: Rect2 = _control_screen_rect(c)
+		var cpath: String = str(c.get_path())
+
+		if enabled_checks.get("out_of_viewport", false):
+			if srect.size.x > 0.0 and srect.size.y > 0.0:
+				if not _is_rect_in_viewport(srect, win_w, win_h):
+					if not _has_in_bounds_clipping_ancestor(c, win_w, win_h):
+						issues.append({
+							"type": "out_of_viewport",
+							"severity": "error",
+							"node_path": cpath,
+							"rect": _rect_to_array(srect),
+							"detail": "Control screen_rect %s extends outside viewport [0, 0, %d, %d]" % [_rect_to_array(srect), win_sz[0], win_sz[1]],
+						})
+						by_type["out_of_viewport"] = int(by_type["out_of_viewport"]) + 1
+
+		if enabled_checks.get("zero_size_visible", false) and _is_leaf_ui_control(c):
+			if c.size.x <= 0.0 or c.size.y <= 0.0:
+				issues.append({
+					"type": "zero_size_visible",
+					"severity": "error",
+					"node_path": cpath,
+					"rect": _rect_to_array(srect),
+					"detail": "Visible leaf Control has non-positive size [%.1f, %.1f]" % [c.size.x, c.size.y],
+				})
+				by_type["zero_size_visible"] = int(by_type["zero_size_visible"]) + 1
+
+		if enabled_checks.get("text_overflow", false):
+			var overflow_detail: String = _detect_text_overflow(c)
+			if not overflow_detail.is_empty():
+				issues.append({
+					"type": "text_overflow",
+					"severity": "warning",
+					"node_path": cpath,
+					"rect": _rect_to_array(srect),
+					"detail": overflow_detail,
+				})
+				by_type["text_overflow"] = int(by_type["text_overflow"]) + 1
+
+		if enabled_checks.get("sibling_overlap", false):
+			var parent: Node = c.get_parent()
+			if parent != null and _is_leaf_interactive_or_text_control(c):
+				var pid: int = parent.get_instance_id()
+				if not parent_groups.has(pid):
+					var arr: Array[Control] = []
+					parent_groups[pid] = arr
+				(parent_groups[pid] as Array[Control]).append(c)
+
+	if enabled_checks.get("sibling_overlap", false):
+		for pid in parent_groups.keys():
+			var siblings: Array[Control] = parent_groups[pid]
+			if siblings.size() < 2:
+				continue
+			var parent_node: Node = siblings[0].get_parent()
+			if parent_node is PanelContainer or parent_node is CenterContainer or parent_node is AspectRatioContainer:
+				continue
+			for i in range(siblings.size()):
+				var a: Control = siblings[i]
+				var ra: Rect2 = _control_screen_rect(a)
+				if ra.size.x <= 0.0 or ra.size.y <= 0.0:
+					continue
+				for j in range(i + 1, siblings.size()):
+					var b: Control = siblings[j]
+					var rb: Rect2 = _control_screen_rect(b)
+					if rb.size.x <= 0.0 or rb.size.y <= 0.0:
+						continue
+					var inter: Rect2 = ra.intersection(rb)
+					if inter.size.x > OVERLAP_MIN_PX and inter.size.y > OVERLAP_MIN_PX:
+						issues.append({
+							"type": "sibling_overlap",
+							"severity": "warning",
+							"node_path": str(a.get_path()),
+							"other_node_path": str(b.get_path()),
+							"rect": _rect_to_array(inter),
+							"detail": "Siblings overlap by [%.1f, %.1f]px" % [inter.size.x, inter.size.y],
+						})
+						by_type["sibling_overlap"] = int(by_type["sibling_overlap"]) + 1
+
+	return _ok({
+		"summary": {
+			"total": issues.size(),
+			"by_type": by_type,
+		},
+		"issues": issues,
+	})
+
+
+func _handle_screenshot(params: Dictionary) -> Dictionary:
+	var output_path: String = str(params.get("output_path", "")).strip_edges()
+	if output_path.is_empty():
+		return _err(ERR_INVALID_PARAMS, "output_path is required")
+
+	var padding_px: int = int(params.get("padding_px", 8))
+	var settle_frames: int = maxi(0, int(params.get("settle_frames", 1)))
+	var node_path: String = str(params.get("node_path", "")).strip_edges()
+
+	var crop_control: Control = null
+	if not node_path.is_empty():
+		var target: Node = _find_node(node_path)
+		if target == null:
+			return _err(ERR_NODE_NOT_FOUND, "node_path not found: %s" % node_path)
+		if not (target is Control):
+			return _err(ERR_INVALID_NODE_TYPE, "node_path is not a Control: %s (%s)" % [node_path, target.get_class()])
+		crop_control = target
+
+	for _i in range(settle_frames):
+		await process_frame
+	await RenderingServer.frame_post_draw
+
+	var tex: ViewportTexture = root.get_texture()
+	if tex == null:
+		return _err(ERR_CAPTURE_FAILED, "root viewport texture is null")
+	var img: Image = tex.get_image()
+	if img == null or img.is_empty():
+		return _err(ERR_CAPTURE_FAILED, "failed to read image from root viewport texture")
+
+	var full_w: int = img.get_width()
+	var full_h: int = img.get_height()
+	var crop_rect_json: Variant = null
+
+	if crop_control != null:
+		var srect: Rect2 = _control_screen_rect(crop_control)
+		var padded: Rect2 = srect.grow(float(padding_px))
+		var bounds: Rect2 = Rect2(0.0, 0.0, float(full_w), float(full_h))
+		var clipped: Rect2 = padded.intersection(bounds)
+		if clipped.size.x < 1.0 or clipped.size.y < 1.0:
+			return _err(ERR_CROP_OUTSIDE, "Target node rect %s is outside captured image %dx%d" % [_rect_to_array(srect), full_w, full_h])
+		var rx: int = clampi(int(floor(clipped.position.x)), 0, full_w - 1)
+		var ry: int = clampi(int(floor(clipped.position.y)), 0, full_h - 1)
+		var rw: int = clampi(int(ceil(clipped.end.x)) - rx, 1, full_w - rx)
+		var rh: int = clampi(int(ceil(clipped.end.y)) - ry, 1, full_h - ry)
+		var crop_i := Rect2i(rx, ry, rw, rh)
+		img = img.get_region(crop_i)
+		crop_rect_json = [rx, ry, rw, rh]
+
+	var base_dir: String = output_path.get_base_dir()
+	if not base_dir.is_empty():
+		DirAccess.make_dir_recursive_absolute(base_dir)
+
+	var save_err: Error = img.save_png(output_path)
+	if save_err != OK:
+		return _err(ERR_SAVE_FAILED, "Failed to save screenshot PNG to '%s' (error %d)" % [output_path, save_err])
+
+	return _ok({
+		"path": output_path,
+		"image_size": [img.get_width(), img.get_height()],
+		"viewport_size": _get_viewport_size(),
+		"window_size": _get_window_size(),
+		"crop_rect": crop_rect_json,
+	})
+
+
+func _parse_mouse_button(name: String) -> int:
+	match name.to_lower():
+		"left":
+			return MOUSE_BUTTON_LEFT
+		"right":
+			return MOUSE_BUTTON_RIGHT
+		"middle":
+			return MOUSE_BUTTON_MIDDLE
+		_:
+			return -1
+
+
+func _mouse_button_mask_for(btn: int) -> int:
+	match btn:
+		MOUSE_BUTTON_LEFT:
+			return MOUSE_BUTTON_MASK_LEFT
+		MOUSE_BUTTON_RIGHT:
+			return MOUSE_BUTTON_MASK_RIGHT
+		MOUSE_BUTTON_MIDDLE:
+			return MOUSE_BUTTON_MASK_MIDDLE
+		_:
+			return 0
+
+
+func _apply_modifiers(ev: InputEventWithModifiers, modifiers: Variant) -> void:
+	if not (modifiers is Array):
+		return
+	for raw_mod in (modifiers as Array):
+		match str(raw_mod).to_lower():
+			"ctrl", "control":
+				ev.ctrl_pressed = true
+			"shift":
+				ev.shift_pressed = true
+			"alt":
+				ev.alt_pressed = true
+			"meta", "cmd", "super":
+				ev.meta_pressed = true
+
+
+func _resolve_point(x: float, y: float, coord_space: String) -> Dictionary:
+	if coord_space == "screen":
+		return {"pos": Vector2(x, y)}
+	if coord_space == "logical":
+		return {"pos": _logical_to_screen_point(Vector2(x, y))}
+	return _err(ERR_INVALID_PARAMS, "Invalid coordinate_space '%s'; expected 'screen' or 'logical'" % coord_space)
+
+
+func _perform_click_at(
+	pos: Vector2,
+	btn_idx: int,
+	double_click: bool,
+	modifiers: Variant,
+	warp_mouse: bool
+) -> void:
+	if warp_mouse:
+		Input.warp_mouse(pos)
+
+	var motion := InputEventMouseMotion.new()
+	motion.position = pos
+	motion.global_position = pos
+	_apply_modifiers(motion, modifiers)
+	Input.parse_input_event(motion)
+	await process_frame
+
+	var press := InputEventMouseButton.new()
+	press.button_index = btn_idx as MouseButton
+	press.pressed = true
+	press.double_click = double_click
+	press.position = pos
+	press.global_position = pos
+	press.button_mask = _mouse_button_mask_for(btn_idx) as MouseButtonMask
+	_apply_modifiers(press, modifiers)
+	Input.parse_input_event(press)
+	await process_frame
+
+	# Always dispatch release after press so no button remains stuck.
+	var release := InputEventMouseButton.new()
+	release.button_index = btn_idx as MouseButton
+	release.pressed = false
+	release.double_click = false
+	release.position = pos
+	release.global_position = pos
+	release.button_mask = 0 as MouseButtonMask
+	_apply_modifiers(release, modifiers)
+	Input.parse_input_event(release)
+	await process_frame
+
+
+func _handle_click(params: Dictionary) -> Dictionary:
+	var btn_name: String = str(params.get("button", "left"))
+	var btn_idx: int = _parse_mouse_button(btn_name)
+	if btn_idx == -1:
+		return _err(ERR_INVALID_PARAMS, "Invalid mouse button '%s'; expected left, right, or middle" % btn_name)
+
+	var double_click: bool = bool(params.get("double_click", false))
+	var modifiers: Variant = params.get("modifiers", [])
+	var warp_mouse: bool = bool(params.get("warp_mouse", true))
+	var force: bool = bool(params.get("force", false))
+
+	var has_selector: bool = (
+		(params.has("node_path") and params["node_path"] != null and not str(params["node_path"]).is_empty())
+		or (params.has("text") and params["text"] != null)
+	)
+
+	var resolved_path: Variant = null
+	var click_pos: Vector2 = Vector2.ZERO
+
+	if has_selector:
+		var sel: Dictionary = _resolve_control(params)
+		if sel.has("error"):
+			return sel
+		var target: Control = sel["control"]
+		resolved_path = str(target.get_path())
+
+		if not force:
+			if not _is_node_visible_respecting_layers(target):
+				return _err(ERR_NOT_VISIBLE, "Target node is not visible: %s" % resolved_path)
+			if _is_control_disabled(target):
+				return _err(ERR_DISABLED, "Target node is disabled: %s" % resolved_path)
+			await _ensure_scrolled_into_view(target)
+			var srect: Rect2 = _control_screen_rect(target)
+			if srect.size.x <= 0.0 or srect.size.y <= 0.0:
+				return _err(ERR_ZERO_SIZE, "Target node has zero size: %s" % resolved_path)
+			click_pos = srect.get_center()
+			var occluder: Control = _find_occluder(target, click_pos)
+			if occluder != null:
+				var occ_path: String = str(occluder.get_path())
+				return _err(
+					ERR_OCCLUDED,
+					"Target node %s is occluded at %s by %s" % [resolved_path, [click_pos.x, click_pos.y], occ_path],
+					{"occluder_path": occ_path, "target_path": resolved_path}
+				)
+		else:
+			await _ensure_scrolled_into_view(target)
+			var srect_force: Rect2 = _control_screen_rect(target)
+			click_pos = srect_force.get_center()
+	elif params.has("x") and params.has("y") and params["x"] != null and params["y"] != null:
+		var coord_space: String = str(params.get("coordinate_space", "screen"))
+		var pt_res: Dictionary = _resolve_point(float(params["x"]), float(params["y"]), coord_space)
+		if pt_res.has("error"):
+			return pt_res
+		click_pos = pt_res["pos"]
+	else:
+		return _err(ERR_INVALID_PARAMS, "click requires node_path, text, or x+y coordinates")
+
+	await _perform_click_at(click_pos, btn_idx, double_click, modifiers, warp_mouse)
+
+	return _ok({
+		"resolved_node_path": resolved_path,
+		"clicked_screen_pos": [snappedf(click_pos.x, 0.01), snappedf(click_pos.y, 0.01)],
+		"focused_path": _get_focused_path(),
+	})
+
+
+func _send_key_press(keycode: int, unicode: int, modifiers: Variant) -> void:
+	var down := InputEventKey.new()
+	down.keycode = keycode as Key
+	down.physical_keycode = keycode as Key
+	down.unicode = unicode
+	down.pressed = true
+	_apply_modifiers(down, modifiers)
+	Input.parse_input_event(down)
+	await process_frame
+
+	# Always dispatch key release even after single-frame delivery.
+	var up := InputEventKey.new()
+	up.keycode = keycode as Key
+	up.physical_keycode = keycode as Key
+	up.unicode = 0
+	up.pressed = false
+	_apply_modifiers(up, modifiers)
+	Input.parse_input_event(up)
+	await process_frame
+
+
+func _resolve_keycode(key_name: String) -> int:
+	var trimmed: String = key_name.strip_edges()
+	var upper: String = trimmed.to_upper()
+	match upper:
+		"ESC", "ESCAPE":
+			return KEY_ESCAPE
+		"RETURN", "ENTER":
+			return KEY_ENTER
+		"TAB":
+			return KEY_TAB
+		"SPACE", "SPACEBAR":
+			return KEY_SPACE
+		"BACKSPACE":
+			return KEY_BACKSPACE
+		"DEL", "DELETE":
+			return KEY_DELETE
+		"ARROWUP", "UP":
+			return KEY_UP
+		"ARROWDOWN", "DOWN":
+			return KEY_DOWN
+		"ARROWLEFT", "LEFT":
+			return KEY_LEFT
+		"ARROWRIGHT", "RIGHT":
+			return KEY_RIGHT
+		"HOME":
+			return KEY_HOME
+		"END":
+			return KEY_END
+		"PAGEUP", "PGUP":
+			return KEY_PAGEUP
+		"PAGEDOWN", "PGDOWN":
+			return KEY_PAGEDOWN
+
+	if upper.begins_with("KEY") and trimmed.length() == 4:
+		var letter: String = trimmed.substr(3, 1)
+		var kc_letter: int = OS.find_keycode_from_string(letter)
+		if kc_letter != KEY_NONE:
+			return kc_letter
+
+	return OS.find_keycode_from_string(trimmed)
+
+
+func _keycode_for_char(ch: String, codepoint: int) -> Dictionary:
+	var shift: bool = false
+	var kc: int = KEY_NONE
+	if codepoint >= 97 and codepoint <= 122:
+		kc = KEY_A + (codepoint - 97)
+	elif codepoint >= 65 and codepoint <= 90:
+		kc = KEY_A + (codepoint - 65)
+		shift = true
+	elif codepoint >= 48 and codepoint <= 57:
+		kc = KEY_0 + (codepoint - 48)
+	elif ch == " ":
+		kc = KEY_SPACE
+	elif ch == "\n":
+		kc = KEY_ENTER
+	elif ch == "\t":
+		kc = KEY_TAB
+	else:
+		var found: int = OS.find_keycode_from_string(ch)
+		if found != KEY_NONE:
+			kc = found
+	return {"keycode": kc, "shift": shift}
+
+
+func _handle_type(params: Dictionary) -> Dictionary:
+	if not params.has("text") or params["text"] == null:
+		return _err(ERR_INVALID_PARAMS, "text is required")
+	var text: String = str(params["text"])
+	var clear_first: bool = bool(params.get("clear_first", false))
+	var submit: bool = bool(params.get("submit", false))
+	var node_path: String = str(params.get("node_path", "")).strip_edges()
+
+	if not node_path.is_empty():
+		var click_res: Dictionary = await _handle_click({"node_path": node_path})
+		if click_res.has("error"):
+			return click_res
+
+	if clear_first:
+		await _send_key_press(KEY_A, 0, ["ctrl"])
+		await _send_key_press(KEY_BACKSPACE, 0, [])
+
+	for i in range(text.length()):
+		var ch: String = text.substr(i, 1)
+		var cp: int = text.unicode_at(i)
+		var info: Dictionary = _keycode_for_char(ch, cp)
+		var mods: Array[String] = []
+		if bool(info["shift"]):
+			mods.append("shift")
+		await _send_key_press(int(info["keycode"]), cp, mods)
+
+	if submit:
+		await _send_key_press(KEY_ENTER, 0, [])
+
+	return _ok({
+		"focused_path": _get_focused_path(),
+		"chars_sent": text.length(),
+	})
+
+
+func _handle_key(params: Dictionary) -> Dictionary:
+	var key_name: String = str(params.get("key", "")).strip_edges()
+	if key_name.is_empty():
+		return _err(ERR_INVALID_PARAMS, "key is required")
+
+	var kc: int = _resolve_keycode(key_name)
+	if kc == KEY_NONE:
+		return _err(ERR_INVALID_PARAMS, "Unknown key name: '%s'" % key_name)
+
+	var modifiers: Variant = params.get("modifiers", [])
+	var repeat: int = maxi(1, int(params.get("repeat", 1)))
+
+	var unicode: int = 0
+	var has_ctrl_alt_meta: bool = false
+	if modifiers is Array:
+		for raw_mod in (modifiers as Array):
+			var ml: String = str(raw_mod).to_lower()
+			if ml == "ctrl" or ml == "control" or ml == "alt" or ml == "meta" or ml == "cmd" or ml == "super":
+				has_ctrl_alt_meta = true
+	if not has_ctrl_alt_meta:
+		if kc == KEY_SPACE:
+			unicode = 32
+		elif key_name.length() == 1:
+			unicode = key_name.unicode_at(0)
+
+	for _r in range(repeat):
+		await _send_key_press(kc, unicode, modifiers)
+
+	return _ok({
+		"focused_path": _get_focused_path(),
+	})
+
+
+func _handle_scroll(params: Dictionary) -> Dictionary:
+	var dir: String = str(params.get("direction", "")).to_lower()
+	var wheel_btn: int = -1
+	match dir:
+		"up":
+			wheel_btn = MOUSE_BUTTON_WHEEL_UP
+		"down":
+			wheel_btn = MOUSE_BUTTON_WHEEL_DOWN
+		"left":
+			wheel_btn = MOUSE_BUTTON_WHEEL_LEFT
+		"right":
+			wheel_btn = MOUSE_BUTTON_WHEEL_RIGHT
+		_:
+			return _err(ERR_INVALID_PARAMS, "Invalid scroll direction '%s'; expected up, down, left, or right" % dir)
+
+	var steps: int = maxi(1, int(params.get("steps", 3)))
+	var pos: Vector2 = Vector2.ZERO
+
+	if params.has("node_path") and params["node_path"] != null and not str(params["node_path"]).is_empty():
+		var sel: Dictionary = _resolve_control({"node_path": params["node_path"]})
+		if sel.has("error"):
+			return sel
+		var target: Control = sel["control"]
+		pos = _control_screen_rect(target).get_center()
+	elif params.has("x") and params.has("y") and params["x"] != null and params["y"] != null:
+		var coord_space: String = str(params.get("coordinate_space", "screen"))
+		var pt_res: Dictionary = _resolve_point(float(params["x"]), float(params["y"]), coord_space)
+		if pt_res.has("error"):
+			return pt_res
+		pos = pt_res["pos"]
+	else:
+		return _err(ERR_INVALID_PARAMS, "scroll requires node_path or x+y coordinates")
+
+	Input.warp_mouse(pos)
+	var motion := InputEventMouseMotion.new()
+	motion.position = pos
+	motion.global_position = pos
+	Input.parse_input_event(motion)
+	await process_frame
+
+	for _i in range(steps):
+		var press := InputEventMouseButton.new()
+		press.button_index = wheel_btn as MouseButton
+		press.pressed = true
+		press.factor = 1.0
+		press.position = pos
+		press.global_position = pos
+		Input.parse_input_event(press)
+		await process_frame
+
+		var release := InputEventMouseButton.new()
+		release.button_index = wheel_btn as MouseButton
+		release.pressed = false
+		release.factor = 1.0
+		release.position = pos
+		release.global_position = pos
+		Input.parse_input_event(release)
+		await process_frame
+
+	return _ok({
+		"screen_pos": [snappedf(pos.x, 0.01), snappedf(pos.y, 0.01)],
+		"steps": steps,
+	})
+
+
+func _resolve_endpoint(ep: Variant, default_coord_space: String) -> Dictionary:
+	if not (ep is Dictionary):
+		return _err(ERR_INVALID_PARAMS, "drag endpoint must be an object with node_path or x+y")
+	var d: Dictionary = ep
+	if d.has("node_path") and d["node_path"] != null and not str(d["node_path"]).is_empty():
+		var sel: Dictionary = _resolve_control({"node_path": d["node_path"]})
+		if sel.has("error"):
+			return sel
+		var target: Control = sel["control"]
+		return {"pos": _control_screen_rect(target).get_center()}
+	if d.has("x") and d.has("y") and d["x"] != null and d["y"] != null:
+		var cs: String = str(d.get("coordinate_space", default_coord_space))
+		return _resolve_point(float(d["x"]), float(d["y"]), cs)
+	return _err(ERR_INVALID_PARAMS, "drag endpoint requires node_path or x+y")
+
+
+func _handle_drag(params: Dictionary) -> Dictionary:
+	var btn_name: String = str(params.get("button", "left"))
+	var btn_idx: int = _parse_mouse_button(btn_name)
+	if btn_idx == -1:
+		return _err(ERR_INVALID_PARAMS, "Invalid mouse button '%s'" % btn_name)
+
+	var steps: int = maxi(1, int(params.get("steps", 8)))
+	var default_cs: String = str(params.get("coordinate_space", "screen"))
+
+	var from_res: Dictionary = _resolve_endpoint(params.get("from", null), default_cs)
+	if from_res.has("error"):
+		return from_res
+	var to_res: Dictionary = _resolve_endpoint(params.get("to", null), default_cs)
+	if to_res.has("error"):
+		return to_res
+
+	var from_pos: Vector2 = from_res["pos"]
+	var to_pos: Vector2 = to_res["pos"]
+	var mask: int = _mouse_button_mask_for(btn_idx)
+
+	Input.warp_mouse(from_pos)
+	var start_motion := InputEventMouseMotion.new()
+	start_motion.position = from_pos
+	start_motion.global_position = from_pos
+	Input.parse_input_event(start_motion)
+	await process_frame
+
+	var press := InputEventMouseButton.new()
+	press.button_index = btn_idx as MouseButton
+	press.pressed = true
+	press.position = from_pos
+	press.global_position = from_pos
+	press.button_mask = mask as MouseButtonMask
+	Input.parse_input_event(press)
+	await process_frame
+
+	var prev_pos: Vector2 = from_pos
+	for step in range(1, steps + 1):
+		var t: float = float(step) / float(steps)
+		var cur_pos: Vector2 = from_pos.lerp(to_pos, t)
+		Input.warp_mouse(cur_pos)
+		var step_motion := InputEventMouseMotion.new()
+		step_motion.position = cur_pos
+		step_motion.global_position = cur_pos
+		step_motion.relative = cur_pos - prev_pos
+		step_motion.button_mask = mask as MouseButtonMask
+		Input.parse_input_event(step_motion)
+		prev_pos = cur_pos
+		await process_frame
+
+	var release := InputEventMouseButton.new()
+	release.button_index = btn_idx as MouseButton
+	release.pressed = false
+	release.position = to_pos
+	release.global_position = to_pos
+	release.button_mask = 0 as MouseButtonMask
+	Input.parse_input_event(release)
+	await process_frame
+
+	return _ok({
+		"from_screen_pos": [snappedf(from_pos.x, 0.01), snappedf(from_pos.y, 0.01)],
+		"to_screen_pos": [snappedf(to_pos.x, 0.01), snappedf(to_pos.y, 0.01)],
+	})
+
+
+func _layout_snapshot(root_node: Node) -> Dictionary:
+	var controls: Array[Control] = []
+	_collect_visible_controls(root_node, controls)
+	var snap: Dictionary = {}
+	for c in controls:
+		snap[str(c.get_path())] = _control_screen_rect(c)
+	return snap
+
+
+func _check_wait_condition(condition: String, node_path: String, expected_text: String) -> Dictionary:
+	match condition:
+		"node_exists":
+			if node_path.is_empty():
+				return {"error": _err(ERR_INVALID_PARAMS, "node_path is required for condition 'node_exists'")}
+			var n: Node = _find_node(node_path)
+			return {"satisfied": n != null, "state": {"exists": n != null}}
+		"node_visible":
+			if node_path.is_empty():
+				return {"error": _err(ERR_INVALID_PARAMS, "node_path is required for condition 'node_visible'")}
+			var n: Node = _find_node(node_path)
+			if n == null:
+				return {"satisfied": false, "state": {"exists": false}}
+			var vis: bool = _is_node_visible_respecting_layers(n)
+			var non_zero: bool = true
+			if n is Control:
+				var r: Rect2 = _control_screen_rect(n as Control)
+				non_zero = r.size.x > 0.0 and r.size.y > 0.0
+			return {"satisfied": vis and non_zero, "state": {"exists": true, "visible": vis, "non_zero_size": non_zero}}
+		"node_hidden":
+			if node_path.is_empty():
+				return {"error": _err(ERR_INVALID_PARAMS, "node_path is required for condition 'node_hidden'")}
+			var n: Node = _find_node(node_path)
+			if n == null:
+				return {"satisfied": true, "state": {"exists": false}}
+			var vis: bool = _is_node_visible_respecting_layers(n)
+			return {"satisfied": not vis, "state": {"exists": true, "visible": vis}}
+		"text_contains":
+			if node_path.is_empty():
+				return {"error": _err(ERR_INVALID_PARAMS, "node_path is required for condition 'text_contains'")}
+			var n: Node = _find_node(node_path)
+			if n == null:
+				return {"satisfied": false, "state": {"exists": false}}
+			var actual: String = _extract_control_text(n)
+			return {"satisfied": actual.contains(expected_text), "state": {"exists": true, "text": actual}}
+		_:
+			return {"error": _err(ERR_INVALID_PARAMS, "Unknown wait_until condition: '%s'" % condition)}
+
+
+func _handle_wait_until(params: Dictionary) -> Dictionary:
+	var condition: String = str(params.get("condition", "")).strip_edges()
+	if condition.is_empty():
+		return _err(ERR_INVALID_PARAMS, "condition is required")
+
+	var node_path: String = str(params.get("node_path", "")).strip_edges()
+	var expected_text: String = str(params.get("text", ""))
+	var frames_param: int = int(params.get("frames", 1))
+	var timeout_ms: int = maxi(1, int(params.get("timeout_ms", 5000)))
+	var start_ms: int = Time.get_ticks_msec()
+	var frames_waited: int = 0
+
+	if condition == "frames":
+		var target_frames: int = maxi(1, frames_param)
+		for _i in range(target_frames):
+			await process_frame
+			frames_waited += 1
+		return _ok({
+			"satisfied": true,
+			"elapsed_ms": Time.get_ticks_msec() - start_ms,
+			"frames_waited": frames_waited,
+		})
+
+	if condition == "layout_stable":
+		var scope_path: String = "/root" if node_path.is_empty() else node_path
+		var scope_node: Node = _find_node(scope_path)
+		if scope_node == null:
+			return _err(ERR_NODE_NOT_FOUND, "node_path not found: %s" % scope_path)
+		var required_stable: int = maxi(1, int(params.get("frames", 2)))
+		var stable_count: int = 0
+		var prev_snap: Dictionary = _layout_snapshot(scope_node)
+		while true:
+			await process_frame
+			frames_waited += 1
+			var cur_snap: Dictionary = _layout_snapshot(scope_node)
+			if cur_snap == prev_snap:
+				stable_count += 1
+				if stable_count >= required_stable:
+					return _ok({
+						"satisfied": true,
+						"elapsed_ms": Time.get_ticks_msec() - start_ms,
+						"frames_waited": frames_waited,
+					})
+			else:
+				stable_count = 0
+			prev_snap = cur_snap
+			var elapsed: int = Time.get_ticks_msec() - start_ms
+			if elapsed >= timeout_ms:
+				return _err(
+					ERR_WAIT_TIMEOUT,
+					"wait_until timed out waiting for layout_stable after %dms" % elapsed,
+					{"condition": condition, "elapsed_ms": elapsed, "frames_waited": frames_waited, "stable_count": stable_count}
+				)
+
+	while true:
+		var check: Dictionary = _check_wait_condition(condition, node_path, expected_text)
+		if check.has("error"):
+			return check["error"]
+		if bool(check.get("satisfied", false)):
+			return _ok({
+				"satisfied": true,
+				"elapsed_ms": Time.get_ticks_msec() - start_ms,
+				"frames_waited": frames_waited,
+			})
+		var elapsed: int = Time.get_ticks_msec() - start_ms
+		if elapsed >= timeout_ms:
+			return _err(
+				ERR_WAIT_TIMEOUT,
+				"wait_until timed out for condition '%s' after %dms" % [condition, elapsed],
+				{
+					"condition": condition,
+					"node_path": node_path,
+					"elapsed_ms": elapsed,
+					"frames_waited": frames_waited,
+					"current_state": check.get("state", {}),
+				}
+			)
+		await process_frame
+		frames_waited += 1
+
+	return _err(ERR_INTERNAL, "unreachable")
+
+
+func _get_dotted_property(root_obj: Object, prop_path: String) -> Dictionary:
+	var parts: PackedStringArray = prop_path.split(".", false)
+	if parts.is_empty():
+		return _err(ERR_INVALID_PARAMS, "property cannot be empty")
+
+	var cur: Variant = root_obj
+	for seg in parts:
+		if cur is Object:
+			var obj: Object = cur
+			if not (seg in obj):
+				return _err(ERR_PROPERTY_NOT_FOUND, "Property segment '%s' not found on %s" % [seg, obj.get_class()])
+			cur = obj.get(seg)
+		elif cur is Dictionary:
+			var d: Dictionary = cur
+			if not d.has(seg):
+				return _err(ERR_PROPERTY_NOT_FOUND, "Dictionary key '%s' not found" % seg)
+			cur = d[seg]
+		elif cur is Vector2:
+			var v2: Vector2 = cur
+			match seg:
+				"x": cur = v2.x
+				"y": cur = v2.y
+				_: return _err(ERR_PROPERTY_NOT_FOUND, "Vector2 has no field '%s'" % seg)
+		elif cur is Vector2i:
+			var v2i: Vector2i = cur
+			match seg:
+				"x": cur = v2i.x
+				"y": cur = v2i.y
+				_: return _err(ERR_PROPERTY_NOT_FOUND, "Vector2i has no field '%s'" % seg)
+		elif cur is Vector3:
+			var v3: Vector3 = cur
+			match seg:
+				"x": cur = v3.x
+				"y": cur = v3.y
+				"z": cur = v3.z
+				_: return _err(ERR_PROPERTY_NOT_FOUND, "Vector3 has no field '%s'" % seg)
+		elif cur is Color:
+			var col: Color = cur
+			match seg:
+				"r": cur = col.r
+				"g": cur = col.g
+				"b": cur = col.b
+				"a": cur = col.a
+				"r8": cur = col.r8
+				"g8": cur = col.g8
+				"b8": cur = col.b8
+				"a8": cur = col.a8
+				_: return _err(ERR_PROPERTY_NOT_FOUND, "Color has no field '%s'" % seg)
+		elif cur is Rect2:
+			var rc: Rect2 = cur
+			match seg:
+				"position": cur = rc.position
+				"size": cur = rc.size
+				"end": cur = rc.end
+				_: return _err(ERR_PROPERTY_NOT_FOUND, "Rect2 has no field '%s'" % seg)
+		else:
+			return _err(ERR_PROPERTY_NOT_FOUND, "Cannot access property '%s' on value of type %s" % [seg, type_string(typeof(cur))])
+
+	return {"value": cur}
+
+
+func _handle_get_property(params: Dictionary) -> Dictionary:
+	var node_path: String = str(params.get("node_path", "")).strip_edges()
+	var property: String = str(params.get("property", "")).strip_edges()
+	if node_path.is_empty() or property.is_empty():
+		return _err(ERR_INVALID_PARAMS, "node_path and property are required")
+
+	var node: Node = _find_node(node_path)
+	if node == null:
+		return _err(ERR_NODE_NOT_FOUND, "Node not found: %s" % node_path)
+
+	var prop_res: Dictionary = _get_dotted_property(node, property)
+	if prop_res.has("error"):
+		return prop_res
+
+	return _ok({
+		"node_path": str(node.get_path()),
+		"property": property,
+		"value": _variant_to_json(prop_res["value"]),
+	})
+
+
+func _handle_call(params: Dictionary) -> Dictionary:
+	var node_path: String = str(params.get("node_path", "")).strip_edges()
+	var method_name: String = str(params.get("method", "")).strip_edges()
+	if node_path.is_empty() or method_name.is_empty():
+		return _err(ERR_INVALID_PARAMS, "node_path and method are required")
+
+	var node: Node = _find_node(node_path)
+	if node == null:
+		return _err(ERR_NODE_NOT_FOUND, "Node not found: %s" % node_path)
+
+	if not node.has_method(method_name):
+		return _err(ERR_METHOD_MISSING, "Node %s has no method '%s'" % [node.get_path(), method_name])
+
+	var args: Array = []
+	if params.has("args") and params["args"] is Array:
+		args = params["args"]
+
+	var call_result: Variant = node.callv(method_name, args)
+	await process_frame
+
+	return _ok({
+		"node_path": str(node.get_path()),
+		"method": method_name,
+		"result": _variant_to_json(call_result),
+	})
+
+
+func _handle_reload_scene(params: Dictionary) -> Dictionary:
+	var target_scene: String = str(params.get("scene", "")).strip_edges()
+	if target_scene.is_empty():
+		target_scene = _current_scene_path
+
+	if is_instance_valid(current_scene):
+		var old_scene: Node = current_scene
+		current_scene = null
+		if old_scene.get_parent() == root:
+			root.remove_child(old_scene)
+		old_scene.queue_free()
+		await process_frame
+
+	var load_err: String = _load_scene_sync(target_scene)
+	if not load_err.is_empty():
+		return _err(ERR_INTERNAL, load_err)
+
+	await process_frame
+
+	return _ok({
+		"scene": _current_scene_path,
+		"viewport_size": _get_viewport_size(),
+		"window_size": _get_window_size(),
+	})
+
+
+func _variant_to_json(v: Variant) -> Variant:
+	match typeof(v):
+		TYPE_NIL:
+			return null
+		TYPE_BOOL, TYPE_INT, TYPE_FLOAT, TYPE_STRING:
+			return v
+		TYPE_STRING_NAME, TYPE_NODE_PATH:
+			return str(v)
+		TYPE_VECTOR2:
+			var v2: Vector2 = v
+			return [v2.x, v2.y]
+		TYPE_VECTOR2I:
+			var v2i: Vector2i = v
+			return [v2i.x, v2i.y]
+		TYPE_VECTOR3:
+			var v3: Vector3 = v
+			return [v3.x, v3.y, v3.z]
+		TYPE_VECTOR3I:
+			var v3i: Vector3i = v
+			return [v3i.x, v3i.y, v3i.z]
+		TYPE_VECTOR4:
+			var v4: Vector4 = v
+			return [v4.x, v4.y, v4.z, v4.w]
+		TYPE_VECTOR4I:
+			var v4i: Vector4i = v
+			return [v4i.x, v4i.y, v4i.z, v4i.w]
+		TYPE_RECT2:
+			var r2: Rect2 = v
+			return [r2.position.x, r2.position.y, r2.size.x, r2.size.y]
+		TYPE_RECT2I:
+			var r2i: Rect2i = v
+			return [r2i.position.x, r2i.position.y, r2i.size.x, r2i.size.y]
+		TYPE_COLOR:
+			var c: Color = v
+			return [c.r, c.g, c.b, c.a]
+		TYPE_ARRAY, TYPE_PACKED_BYTE_ARRAY, TYPE_PACKED_INT32_ARRAY, TYPE_PACKED_INT64_ARRAY, TYPE_PACKED_FLOAT32_ARRAY, TYPE_PACKED_FLOAT64_ARRAY, TYPE_PACKED_STRING_ARRAY, TYPE_PACKED_VECTOR2_ARRAY, TYPE_PACKED_VECTOR3_ARRAY, TYPE_PACKED_COLOR_ARRAY:
+			var out_arr: Array = []
+			for item in v:
+				out_arr.append(_variant_to_json(item))
+			return out_arr
+		TYPE_DICTIONARY:
+			var out_dict: Dictionary = {}
+			var d: Dictionary = v
+			for k in d.keys():
+				out_dict[str(k)] = _variant_to_json(d[k])
+			return out_dict
+		TYPE_OBJECT:
+			if v == null:
+				return null
+			return str(v)
+		_:
+			return str(v)
