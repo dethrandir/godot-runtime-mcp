@@ -33,6 +33,18 @@ async fn main() {
         Commands::Setup => eprintln!("godot-runtime-mcp setup: not yet wired (Task 7)"),
         Commands::Doctor => eprintln!("godot-runtime-mcp doctor: not yet wired (Task 7)"),
         Commands::Probe => eprintln!("godot-runtime-mcp probe: not yet wired (Task 7)"),
-        Commands::Serve => eprintln!("godot-runtime-mcp serve: not yet wired (Task 6)"),
+        Commands::Serve => {
+            let config = match godot_runtime_mcp::load_config(None) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    eprintln!("godot-runtime-mcp serve: {err}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(err) = godot_runtime_mcp::mcp::run_stdio_server(config).await {
+                eprintln!("godot-runtime-mcp serve: {err}");
+                std::process::exit(1);
+            }
+        }
     }
 }

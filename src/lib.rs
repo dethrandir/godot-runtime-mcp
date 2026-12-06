@@ -2,6 +2,7 @@ pub mod bridge;
 pub mod config;
 pub mod display;
 pub mod error;
+pub mod mcp;
 pub mod session;
 
 pub use config::{

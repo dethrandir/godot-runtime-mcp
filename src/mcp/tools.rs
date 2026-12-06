@@ -1,0 +1,1459 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::config::{AppConfig, RendererMode, Resolution};
+use crate::error::McpError;
+use crate::session::{LaunchOptions, SessionInfo, SessionManager};
+
+static SHOT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const DEFAULT_MAX_DEPTH: i64 = 12;
+const DEFAULT_PADDING_PX: i64 = 8;
+const DEFAULT_SETTLE_FRAMES: i64 = 1;
+const DEFAULT_LOG_LIMIT: usize = 200;
+const DEFAULT_SCROLL_STEPS: i64 = 3;
+const DEFAULT_DRAG_STEPS: i64 = 8;
+const DEFAULT_WAIT_TIMEOUT_MS: i64 = 5000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCallOutput {
+    pub content: Vec<Value>,
+    pub is_error: bool,
+}
+
+impl ToolCallOutput {
+    pub fn ok_json(val: Value) -> Self {
+        let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+        Self {
+            content: vec![json!({
+                "type": "text",
+                "text": text,
+            })],
+            is_error: false,
+        }
+    }
+
+    pub fn ok_with_image(val: Value, image_b64: String, mime_type: &str) -> Self {
+        let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
+        Self {
+            content: vec![
+                json!({
+                    "type": "text",
+                    "text": text,
+                }),
+                json!({
+                    "type": "image",
+                    "data": image_b64,
+                    "mimeType": mime_type,
+                }),
+            ],
+            is_error: false,
+        }
+    }
+
+    pub fn from_mcp_error(err: &McpError) -> Self {
+        Self::err_json(err.to_error_json())
+    }
+
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self::err_json(json!({
+            "error": "invalid_params",
+            "message": message.into(),
+        }))
+    }
+
+    pub fn unknown_tool(name: &str) -> Self {
+        Self::err_json(json!({
+            "error": "unknown_tool",
+            "message": format!("unknown tool '{name}'"),
+        }))
+    }
+
+    fn err_json(payload: Value) -> Self {
+        let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        Self {
+            content: vec![json!({
+                "type": "text",
+                "text": text,
+            })],
+            is_error: true,
+        }
+    }
+}
+
+pub fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "godot_launch",
+            "description": "Launch a Godot 4 project inside an isolated virtual display session (zero focus steal).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Path to the Godot 4 project directory containing project.godot."
+                    },
+                    "scene": {
+                        "type": "string",
+                        "description": "Optional scene path (e.g. res://scenes/main.tscn) to override main_scene."
+                    },
+                    "godot_executable": {
+                        "type": "string",
+                        "description": "Optional explicit Godot 4 executable path override for this session."
+                    },
+                    "resolution": {
+                        "type": "string",
+                        "description": "Window resolution in WxH format (default \"1280x720\")."
+                    },
+                    "locale": {
+                        "type": "string",
+                        "description": "Optional locale/language code passed via --language."
+                    },
+                    "renderer": {
+                        "type": "string",
+                        "enum": ["auto", "vulkan", "opengl3", "software_vulkan", "software_gl"],
+                        "description": "Renderer mode (default \"auto\")."
+                    },
+                    "gpu_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional GPU index passed via --gpu-index."
+                    },
+                    "isolated_user_dir": {
+                        "type": "boolean",
+                        "description": "Isolate user:// inside the session temp directory (default true)."
+                    },
+                    "auto_import": {
+                        "type": "boolean",
+                        "description": "Run locked headless --editor --import if .godot/ cache is missing (default false)."
+                    },
+                    "extra_args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional extra CLI arguments appended to the Godot command."
+                    },
+                    "launch_timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Total launch timeout budget in milliseconds (default 30000)."
+                    }
+                },
+                "required": ["project_path"]
+            }
+        }),
+        json!({
+            "name": "godot_list_sessions",
+            "description": "List all active Godot runtime sessions with status, scene, resolution, uptime, and mutation flag.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "godot_reload",
+            "description": "Reload the current scene (or switch scenes) in an active session, optionally restarting Godot on the warm display.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID (optional when only one session is active)."
+                    },
+                    "scene": {
+                        "type": "string",
+                        "description": "Optional scene path (res://...) to switch to."
+                    },
+                    "hard_restart": {
+                        "type": "boolean",
+                        "description": "Restart the Godot process on the warm virtual display and reset session_mutated (default false)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "godot_stop",
+            "description": "Gracefully stop one or all active Godot runtime sessions and clean up their virtual displays.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID (optional when only one session is active)."
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "description": "Stop all active sessions (default false)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "godot_get_ui_tree",
+            "description": "Inspect the runtime Godot Control UI tree with logical/screen rects, text, focus, and visibility.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "root_path": {
+                        "type": "string",
+                        "description": "Root node path to walk (default \"/root\")."
+                    },
+                    "only_visible": {
+                        "type": "boolean",
+                        "description": "Include only visible controls (default true)."
+                    },
+                    "interactive_only": {
+                        "type": "boolean",
+                        "description": "Include only interactive controls (default false)."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum tree traversal depth (default 12)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "godot_audit_layout",
+            "description": "Run deterministic layout checks (out_of_viewport, sibling_overlap, zero_size_visible, text_overflow) on visible Controls.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "root_path": {
+                        "type": "string",
+                        "description": "Root node path to audit (default \"/root\")."
+                    },
+                    "checks": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["out_of_viewport", "sibling_overlap", "zero_size_visible", "text_overflow"]
+                        },
+                        "description": "Optional subset of checks to run (defaults to all)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "godot_screenshot",
+            "description": "Capture a frame-accurate PNG screenshot (full viewport or cropped to a Control node) and optionally return it inline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "node_path": {
+                        "type": "string",
+                        "description": "Optional Control node path (or %UniqueName) to crop around."
+                    },
+                    "padding_px": {
+                        "type": "integer",
+                        "description": "Padding around cropped node_path in pixels (default 8)."
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Optional output PNG path; defaults to a unique file inside the session artifacts_dir."
+                    },
+                    "inline_image": {
+                        "type": "boolean",
+                        "description": "Attach PNG as an MCP image content block (default true)."
+                    },
+                    "settle_frames": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of process frames to wait before capture (default 1)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "godot_get_logs",
+            "description": "Read incremental stdout/stderr logs from a running Godot session using sequence cursors.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "since_cursor": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional sequence cursor; if omitted, continues from previous godot_get_logs call."
+                    },
+                    "level": {
+                        "type": "string",
+                        "enum": ["all", "warnings", "errors"],
+                        "description": "Minimum log severity filter (default \"all\")."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Maximum number of log entries to return (default 200)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "godot_click",
+            "description": "Click a Control selected by node_path/%UniqueName/text or explicit coordinates via Godot's Input pipeline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "node_path": { "type": "string" },
+                    "text": { "type": "string" },
+                    "text_match": {
+                        "type": "string",
+                        "enum": ["exact", "contains"],
+                        "description": "Text matching mode when selecting by text (default \"exact\")."
+                    },
+                    "match_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based disambiguation index when multiple visible controls match text."
+                    },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "coordinate_space": {
+                        "type": "string",
+                        "enum": ["screen", "logical"],
+                        "description": "Coordinate space for x/y (default \"screen\")."
+                    },
+                    "button": {
+                        "type": "string",
+                        "enum": ["left", "right", "middle"],
+                        "description": "Mouse button (default \"left\")."
+                    },
+                    "double_click": {
+                        "type": "boolean",
+                        "description": "Dispatch a double click (default false)."
+                    },
+                    "modifiers": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["ctrl", "shift", "alt", "meta"]
+                        }
+                    },
+                    "warp_mouse": {
+                        "type": "boolean",
+                        "description": "Warp virtual mouse cursor to target point before clicking (default true)."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Bypass visibility/disabled/occlusion actionability checks (default false)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "godot_type",
+            "description": "Type text into the focused Control (optionally clicking node_path first to focus).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "node_path": { "type": "string" },
+                    "clear_first": {
+                        "type": "boolean",
+                        "description": "Send Ctrl+A and Backspace before typing (default false)."
+                    },
+                    "submit": {
+                        "type": "boolean",
+                        "description": "Send Enter after typing (default false)."
+                    }
+                },
+                "required": ["text"]
+            }
+        }),
+        json!({
+            "name": "godot_key",
+            "description": "Send a key press/release event with optional modifiers and repeat count.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "key": { "type": "string" },
+                    "modifiers": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["ctrl", "shift", "alt", "meta"]
+                        }
+                    },
+                    "repeat": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Number of times to press the key (default 1)."
+                    }
+                },
+                "required": ["key"]
+            }
+        }),
+        json!({
+            "name": "godot_scroll",
+            "description": "Send mouse wheel scroll events at a node_path or coordinate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "node_path": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "direction": {
+                        "type": "string",
+                        "enum": ["up", "down", "left", "right"]
+                    },
+                    "steps": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Number of wheel ticks (default 3)."
+                    },
+                    "coordinate_space": {
+                        "type": "string",
+                        "enum": ["screen", "logical"],
+                        "description": "Coordinate space for x/y (default \"screen\")."
+                    }
+                },
+                "required": ["direction"]
+            }
+        }),
+        json!({
+            "name": "godot_drag",
+            "description": "Drag the mouse pointer from one node_path or coordinate to another.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "from": {
+                        "type": "object",
+                        "properties": {
+                            "node_path": { "type": "string" },
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "coordinate_space": {
+                                "type": "string",
+                                "enum": ["screen", "logical"]
+                            }
+                        }
+                    },
+                    "to": {
+                        "type": "object",
+                        "properties": {
+                            "node_path": { "type": "string" },
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "coordinate_space": {
+                                "type": "string",
+                                "enum": ["screen", "logical"]
+                            }
+                        }
+                    },
+                    "button": {
+                        "type": "string",
+                        "enum": ["left", "right", "middle"],
+                        "description": "Mouse button held during drag (default \"left\")."
+                    },
+                    "steps": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Interpolation steps (default 8)."
+                    },
+                    "coordinate_space": {
+                        "type": "string",
+                        "enum": ["screen", "logical"],
+                        "description": "Default coordinate space for endpoints (default \"screen\")."
+                    }
+                },
+                "required": ["from", "to"]
+            }
+        }),
+        json!({
+            "name": "godot_wait_until",
+            "description": "Wait deterministically until a UI/scene condition is satisfied or timeout_ms elapses.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "condition": {
+                        "type": "string",
+                        "enum": [
+                            "node_exists",
+                            "node_visible",
+                            "node_hidden",
+                            "text_contains",
+                            "layout_stable",
+                            "frames"
+                        ]
+                    },
+                    "node_path": { "type": "string" },
+                    "text": { "type": "string" },
+                    "frames": {
+                        "type": "integer",
+                        "minimum": 1
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Timeout in milliseconds (default 5000)."
+                    }
+                },
+                "required": ["condition"]
+            }
+        }),
+        json!({
+            "name": "godot_get_property",
+            "description": "Read a property (including dotted sub-properties like \"modulate.a\") on a runtime Node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "node_path": { "type": "string" },
+                    "property": { "type": "string" }
+                },
+                "required": ["node_path", "property"]
+            }
+        }),
+        json!({
+            "name": "godot_call",
+            "description": "Invoke a method on a runtime Node (marks session_mutated: true and evidence_class: \"state_mutated\").",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "node_path": { "type": "string" },
+                    "method": { "type": "string" },
+                    "args": {
+                        "type": "array",
+                        "description": "Arguments passed to callv (default [])."
+                    }
+                },
+                "required": ["node_path", "method"]
+            }
+        }),
+    ]
+}
+
+pub async fn dispatch_tool(manager: &SessionManager, name: &str, args: Value) -> ToolCallOutput {
+    dispatch_tool_with_config(manager, None, name, args).await
+}
+
+pub(crate) async fn dispatch_tool_with_config(
+    manager: &SessionManager,
+    config: Option<&AppConfig>,
+    name: &str,
+    args: Value,
+) -> ToolCallOutput {
+    let map = match require_object_args(args) {
+        Ok(m) => m,
+        Err(out) => return out,
+    };
+
+    match name {
+        "godot_launch" => handle_launch(manager, config, map).await,
+        "godot_list_sessions" => handle_list_sessions(manager).await,
+        "godot_reload" => handle_reload(manager, map).await,
+        "godot_stop" => handle_stop(manager, map).await,
+        "godot_get_ui_tree" => handle_get_ui_tree(manager, map).await,
+        "godot_audit_layout" => handle_audit_layout(manager, map).await,
+        "godot_screenshot" => handle_screenshot(manager, map).await,
+        "godot_get_logs" => handle_get_logs(manager, map).await,
+        "godot_click" => handle_click(manager, map).await,
+        "godot_type" => handle_type(manager, map).await,
+        "godot_key" => handle_key(manager, map).await,
+        "godot_scroll" => handle_scroll(manager, map).await,
+        "godot_drag" => handle_drag(manager, map).await,
+        "godot_wait_until" => handle_wait_until(manager, map).await,
+        "godot_get_property" => handle_get_property(manager, map).await,
+        "godot_call" => handle_call(manager, map).await,
+        _ => ToolCallOutput::unknown_tool(name),
+    }
+}
+
+async fn handle_launch(
+    manager: &SessionManager,
+    config: Option<&AppConfig>,
+    map: Map<String, Value>,
+) -> ToolCallOutput {
+    let project_path = match require_non_empty_str(&map, "project_path") {
+        Ok(p) => PathBuf::from(p),
+        Err(out) => return out,
+    };
+    let scene = match optional_non_empty_str(&map, "scene") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let godot_executable = match optional_non_empty_str(&map, "godot_executable") {
+        Ok(v) => v.map(PathBuf::from),
+        Err(out) => return out,
+    };
+    let default_resolution = config
+        .map(|c| c.display.default_resolution)
+        .unwrap_or_default();
+    let resolution = match optional_non_empty_str(&map, "resolution") {
+        Ok(Some(raw)) => match Resolution::parse(&raw) {
+            Ok(r) => r,
+            Err(err) => return ToolCallOutput::from_mcp_error(&err),
+        },
+        Ok(None) => default_resolution,
+        Err(out) => return out,
+    };
+    let locale = match optional_non_empty_str(&map, "locale") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let default_renderer = config
+        .map(|c| c.display.preferred_renderer)
+        .unwrap_or(RendererMode::Auto);
+    let renderer = match optional_non_empty_str(&map, "renderer") {
+        Ok(Some(raw)) => match parse_renderer_mode(&raw) {
+            Ok(r) => r,
+            Err(out) => return out,
+        },
+        Ok(None) => default_renderer,
+        Err(out) => return out,
+    };
+    let gpu_index = match optional_u64(&map, "gpu_index") {
+        Ok(Some(n)) => match u32::try_from(n) {
+            Ok(idx) => Some(idx),
+            Err(_) => return ToolCallOutput::invalid_params("gpu_index exceeds u32 range"),
+        },
+        Ok(None) => None,
+        Err(out) => return out,
+    };
+    let default_isolated = config.map(|c| c.session.isolated_user_dir).unwrap_or(true);
+    let isolated_user_dir = match optional_bool(&map, "isolated_user_dir", default_isolated) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let auto_import = match optional_bool(&map, "auto_import", false) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let extra_args = match optional_string_array(&map, "extra_args") {
+        Ok(Some(v)) => v,
+        Ok(None) => Vec::new(),
+        Err(out) => return out,
+    };
+    let default_timeout = config
+        .map(|c| c.session.launch_timeout_ms)
+        .unwrap_or(30_000);
+    let launch_timeout_ms = match optional_u64(&map, "launch_timeout_ms") {
+        Ok(Some(0)) => {
+            return ToolCallOutput::invalid_params("launch_timeout_ms must be >= 1");
+        }
+        Ok(Some(v)) => v,
+        Ok(None) => default_timeout,
+        Err(out) => return out,
+    };
+
+    let opts = LaunchOptions {
+        project_path,
+        scene,
+        godot_executable,
+        resolution,
+        locale,
+        renderer,
+        gpu_index,
+        isolated_user_dir,
+        auto_import,
+        extra_args,
+        launch_timeout_ms,
+    };
+
+    match manager.launch(opts).await {
+        Ok(info) => session_info_output(&info),
+        Err(err) => ToolCallOutput::from_mcp_error(&err),
+    }
+}
+
+async fn handle_list_sessions(manager: &SessionManager) -> ToolCallOutput {
+    let sessions = manager.list_sessions().await;
+    let items: Vec<Value> = sessions
+        .into_iter()
+        .map(|info| {
+            let resolution = format!("{}x{}", info.window_size[0], info.window_size[1]);
+            let mut v = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("status".to_string(), json!("running"));
+                obj.insert("resolution".to_string(), json!(resolution));
+            }
+            v
+        })
+        .collect();
+
+    ToolCallOutput::ok_json(json!({
+        "evidence_class": "observed",
+        "sessions": items,
+    }))
+}
+
+async fn handle_reload(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let scene = match optional_non_empty_str(&map, "scene") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let hard_restart = match optional_bool(&map, "hard_restart", false) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+
+    match manager
+        .reload(session_id.as_deref(), scene, hard_restart)
+        .await
+    {
+        Ok(info) => session_info_output(&info),
+        Err(err) => ToolCallOutput::from_mcp_error(&err),
+    }
+}
+
+async fn handle_stop(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let all = match optional_bool(&map, "all", false) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+
+    match manager.stop(session_id.as_deref(), all).await {
+        Ok(res) => {
+            let mut val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+            attach_observed_evidence(&mut val);
+            ToolCallOutput::ok_json(val)
+        }
+        Err(err) => ToolCallOutput::from_mcp_error(&err),
+    }
+}
+
+async fn handle_get_ui_tree(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let root_path = match optional_non_empty_str(&map, "root_path") {
+        Ok(v) => v.unwrap_or_else(|| "/root".to_string()),
+        Err(out) => return out,
+    };
+    let only_visible = match optional_bool(&map, "only_visible", true) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let interactive_only = match optional_bool(&map, "interactive_only", false) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let max_depth = match optional_i64(&map, "max_depth") {
+        Ok(Some(d)) if d < 1 => {
+            return ToolCallOutput::invalid_params("max_depth must be >= 1");
+        }
+        Ok(Some(d)) => d,
+        Ok(None) => DEFAULT_MAX_DEPTH,
+        Err(out) => return out,
+    };
+
+    let params = json!({
+        "root_path": root_path,
+        "only_visible": only_visible,
+        "interactive_only": interactive_only,
+        "max_depth": max_depth,
+    });
+    call_bridge_json(manager, session_id.as_deref(), "get_ui_tree", params, false).await
+}
+
+async fn handle_audit_layout(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let root_path = match optional_non_empty_str(&map, "root_path") {
+        Ok(v) => v.unwrap_or_else(|| "/root".to_string()),
+        Err(out) => return out,
+    };
+    let checks = match optional_string_array(&map, "checks") {
+        Ok(Some(list)) => {
+            for chk in &list {
+                if !matches!(
+                    chk.as_str(),
+                    "out_of_viewport" | "sibling_overlap" | "zero_size_visible" | "text_overflow"
+                ) {
+                    return ToolCallOutput::invalid_params(format!(
+                        "invalid audit check '{chk}'; expected out_of_viewport, sibling_overlap, zero_size_visible, or text_overflow"
+                    ));
+                }
+            }
+            Some(list)
+        }
+        Ok(None) => None,
+        Err(out) => return out,
+    };
+
+    let mut params = json!({ "root_path": root_path });
+    if let Some(chks) = checks {
+        params["checks"] = json!(chks);
+    }
+    call_bridge_json(
+        manager,
+        session_id.as_deref(),
+        "audit_layout",
+        params,
+        false,
+    )
+    .await
+}
+
+async fn handle_screenshot(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let node_path = match optional_non_empty_str(&map, "node_path") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let padding_px = match optional_i64(&map, "padding_px") {
+        Ok(Some(v)) => v,
+        Ok(None) => DEFAULT_PADDING_PX,
+        Err(out) => return out,
+    };
+    let inline_image = match optional_bool(&map, "inline_image", true) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let settle_frames = match optional_i64(&map, "settle_frames") {
+        Ok(Some(v)) if v < 0 => {
+            return ToolCallOutput::invalid_params("settle_frames must be >= 0");
+        }
+        Ok(Some(v)) => v,
+        Ok(None) => DEFAULT_SETTLE_FRAMES,
+        Err(out) => return out,
+    };
+    let requested_output = match optional_non_empty_str(&map, "output_path") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+
+    let output_path = match requested_output {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                p
+            } else {
+                match std::env::current_dir() {
+                    Ok(cwd) => cwd.join(p),
+                    Err(e) => return ToolCallOutput::from_mcp_error(&McpError::Io(e)),
+                }
+            }
+        }
+        None => {
+            let artifacts_dir = match manager.session_artifacts_dir(session_id.as_deref()).await {
+                Ok(dir) => dir,
+                Err(err) => return ToolCallOutput::from_mcp_error(&err),
+            };
+            let seq = SHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            artifacts_dir.join(format!("shot-{seq}.png"))
+        }
+    };
+
+    let mut params = json!({
+        "output_path": output_path.to_string_lossy(),
+        "padding_px": padding_px,
+        "settle_frames": settle_frames,
+    });
+    if let Some(np) = node_path {
+        params["node_path"] = json!(np);
+    }
+
+    let (mut result, session_mutated) = match manager
+        .call_bridge(session_id.as_deref(), "screenshot", params, false)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return ToolCallOutput::from_mcp_error(&err),
+    };
+
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("session_mutated".to_string(), json!(session_mutated));
+        obj.entry("evidence_class".to_string())
+            .or_insert_with(|| json!("observed"));
+    }
+
+    if !inline_image {
+        return ToolCallOutput::ok_json(result);
+    }
+
+    let saved_path = result
+        .get("path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or(output_path);
+
+    let png_bytes = match tokio::fs::read(&saved_path).await {
+        Ok(bytes) => bytes,
+        Err(err) => return ToolCallOutput::from_mcp_error(&McpError::Io(err)),
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    ToolCallOutput::ok_with_image(result, encoded, "image/png")
+}
+
+async fn handle_get_logs(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let since_cursor = match optional_u64(&map, "since_cursor") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let level = match optional_non_empty_str(&map, "level") {
+        Ok(Some(raw)) => {
+            let lower = raw.to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "all" | "warnings" | "warning" | "errors" | "error" | "info"
+            ) {
+                return ToolCallOutput::invalid_params(format!(
+                    "invalid log level '{raw}'; expected all, warnings, or errors"
+                ));
+            }
+            lower
+        }
+        Ok(None) => "all".to_string(),
+        Err(out) => return out,
+    };
+    let limit = match optional_u64(&map, "limit") {
+        Ok(Some(n)) => match usize::try_from(n) {
+            Ok(v) => v,
+            Err(_) => return ToolCallOutput::invalid_params("limit exceeds usize range"),
+        },
+        Ok(None) => DEFAULT_LOG_LIMIT,
+        Err(out) => return out,
+    };
+
+    match manager
+        .get_logs(session_id.as_deref(), since_cursor, &level, limit)
+        .await
+    {
+        Ok(res) => {
+            let mut val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+            attach_observed_evidence(&mut val);
+            ToolCallOutput::ok_json(val)
+        }
+        Err(err) => ToolCallOutput::from_mcp_error(&err),
+    }
+}
+
+async fn handle_click(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    if let Err(out) = validate_optional_number(&map, "x").and(validate_optional_number(&map, "y")) {
+        return out;
+    }
+    let mut bridge_params = map;
+    bridge_params.remove("session_id");
+    call_bridge_json(
+        manager,
+        session_id.as_deref(),
+        "click",
+        Value::Object(bridge_params),
+        false,
+    )
+    .await
+}
+
+async fn handle_type(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let text = match require_str(&map, "text") {
+        Ok(t) => t,
+        Err(out) => return out,
+    };
+    let node_path = match optional_non_empty_str(&map, "node_path") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let clear_first = match optional_bool(&map, "clear_first", false) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let submit = match optional_bool(&map, "submit", false) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+
+    let mut params = json!({
+        "text": text,
+        "clear_first": clear_first,
+        "submit": submit,
+    });
+    if let Some(np) = node_path {
+        params["node_path"] = json!(np);
+    }
+
+    call_bridge_json(manager, session_id.as_deref(), "type", params, false).await
+}
+
+async fn handle_key(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let key = match require_non_empty_str(&map, "key") {
+        Ok(k) => k,
+        Err(out) => return out,
+    };
+    let modifiers = match optional_string_array(&map, "modifiers") {
+        Ok(Some(m)) => m,
+        Ok(None) => Vec::new(),
+        Err(out) => return out,
+    };
+    let repeat = match optional_i64(&map, "repeat") {
+        Ok(Some(r)) if r < 1 => return ToolCallOutput::invalid_params("repeat must be >= 1"),
+        Ok(Some(r)) => r,
+        Ok(None) => 1,
+        Err(out) => return out,
+    };
+
+    let params = json!({
+        "key": key,
+        "modifiers": modifiers,
+        "repeat": repeat,
+    });
+    call_bridge_json(manager, session_id.as_deref(), "key", params, false).await
+}
+
+async fn handle_scroll(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let direction = match require_non_empty_str(&map, "direction") {
+        Ok(d) => d,
+        Err(out) => return out,
+    };
+    if let Err(out) = validate_optional_number(&map, "x").and(validate_optional_number(&map, "y")) {
+        return out;
+    }
+    let steps = match optional_i64(&map, "steps") {
+        Ok(Some(s)) if s < 1 => return ToolCallOutput::invalid_params("steps must be >= 1"),
+        Ok(Some(s)) => s,
+        Ok(None) => DEFAULT_SCROLL_STEPS,
+        Err(out) => return out,
+    };
+
+    let mut bridge_params = map;
+    bridge_params.remove("session_id");
+    bridge_params.insert("direction".to_string(), json!(direction));
+    bridge_params.insert("steps".to_string(), json!(steps));
+
+    call_bridge_json(
+        manager,
+        session_id.as_deref(),
+        "scroll",
+        Value::Object(bridge_params),
+        false,
+    )
+    .await
+}
+
+async fn handle_drag(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    for endpoint_key in ["from", "to"] {
+        let Some(Value::Object(ep)) = map.get(endpoint_key) else {
+            return ToolCallOutput::invalid_params(format!(
+                "{endpoint_key} must be an object with node_path or x+y"
+            ));
+        };
+        if let Err(out) = validate_optional_number(ep, "x").and(validate_optional_number(ep, "y")) {
+            return out;
+        }
+    }
+    let steps = match optional_i64(&map, "steps") {
+        Ok(Some(s)) if s < 1 => return ToolCallOutput::invalid_params("steps must be >= 1"),
+        Ok(Some(s)) => s,
+        Ok(None) => DEFAULT_DRAG_STEPS,
+        Err(out) => return out,
+    };
+
+    let mut bridge_params = map;
+    bridge_params.remove("session_id");
+    bridge_params.insert("steps".to_string(), json!(steps));
+
+    call_bridge_json(
+        manager,
+        session_id.as_deref(),
+        "drag",
+        Value::Object(bridge_params),
+        false,
+    )
+    .await
+}
+
+async fn handle_wait_until(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let condition = match require_non_empty_str(&map, "condition") {
+        Ok(c) => c,
+        Err(out) => return out,
+    };
+    let timeout_ms = match optional_i64(&map, "timeout_ms") {
+        Ok(Some(t)) if t < 1 => {
+            return ToolCallOutput::invalid_params("timeout_ms must be >= 1");
+        }
+        Ok(Some(t)) => t,
+        Ok(None) => DEFAULT_WAIT_TIMEOUT_MS,
+        Err(out) => return out,
+    };
+
+    let mut bridge_params = map;
+    bridge_params.remove("session_id");
+    bridge_params.insert("condition".to_string(), json!(condition));
+    bridge_params.insert("timeout_ms".to_string(), json!(timeout_ms));
+
+    call_bridge_json(
+        manager,
+        session_id.as_deref(),
+        "wait_until",
+        Value::Object(bridge_params),
+        false,
+    )
+    .await
+}
+
+async fn handle_get_property(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let node_path = match require_non_empty_str(&map, "node_path") {
+        Ok(p) => p,
+        Err(out) => return out,
+    };
+    let property = match require_non_empty_str(&map, "property") {
+        Ok(p) => p,
+        Err(out) => return out,
+    };
+
+    let params = json!({
+        "node_path": node_path,
+        "property": property,
+    });
+    call_bridge_json(
+        manager,
+        session_id.as_deref(),
+        "get_property",
+        params,
+        false,
+    )
+    .await
+}
+
+async fn handle_call(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let node_path = match require_non_empty_str(&map, "node_path") {
+        Ok(p) => p,
+        Err(out) => return out,
+    };
+    let method = match require_non_empty_str(&map, "method") {
+        Ok(m) => m,
+        Err(out) => return out,
+    };
+    let args = match map.get("args") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(_) => return ToolCallOutput::invalid_params("args must be a JSON array"),
+    };
+
+    let params = json!({
+        "node_path": node_path,
+        "method": method,
+        "args": args,
+    });
+
+    match manager
+        .call_bridge(session_id.as_deref(), "call", params, true)
+        .await
+    {
+        Ok((mut result, session_mutated)) => {
+            if let Some(obj) = result.as_object_mut() {
+                obj.insert("evidence_class".to_string(), json!("state_mutated"));
+                obj.insert("session_mutated".to_string(), json!(session_mutated));
+            }
+            ToolCallOutput::ok_json(result)
+        }
+        Err(err) => ToolCallOutput::from_mcp_error(&err),
+    }
+}
+
+async fn call_bridge_json(
+    manager: &SessionManager,
+    session_id: Option<&str>,
+    method: &str,
+    params: Value,
+    mutates_state: bool,
+) -> ToolCallOutput {
+    match manager
+        .call_bridge(session_id, method, params, mutates_state)
+        .await
+    {
+        Ok((result, _)) => ToolCallOutput::ok_json(result),
+        Err(err) => ToolCallOutput::from_mcp_error(&err),
+    }
+}
+
+fn session_info_output(info: &SessionInfo) -> ToolCallOutput {
+    let mut val = serde_json::to_value(info).unwrap_or_else(|_| json!({}));
+    attach_observed_evidence(&mut val);
+    ToolCallOutput::ok_json(val)
+}
+
+fn attach_observed_evidence(val: &mut Value) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("evidence_class".to_string())
+            .or_insert_with(|| json!("observed"));
+    }
+}
+
+fn require_object_args(args: Value) -> std::result::Result<Map<String, Value>, ToolCallOutput> {
+    match args {
+        Value::Null => Ok(Map::new()),
+        Value::Object(m) => Ok(m),
+        _ => Err(ToolCallOutput::invalid_params(
+            "tool arguments must be a JSON object",
+        )),
+    }
+}
+
+fn require_str(map: &Map<String, Value>, key: &str) -> std::result::Result<String, ToolCallOutput> {
+    match map.get(key) {
+        Some(Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(ToolCallOutput::invalid_params(format!(
+            "{key} must be a string"
+        ))),
+        None => Err(ToolCallOutput::invalid_params(format!("{key} is required"))),
+    }
+}
+
+fn require_non_empty_str(
+    map: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<String, ToolCallOutput> {
+    let s = require_str(map, key)?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err(ToolCallOutput::invalid_params(format!(
+            "{key} must be a non-empty string"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn optional_non_empty_str(
+    map: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<String>, ToolCallOutput> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(ToolCallOutput::invalid_params(format!(
+            "{key} must be a string"
+        ))),
+    }
+}
+
+fn optional_bool(
+    map: &Map<String, Value>,
+    key: &str,
+    default: bool,
+) -> std::result::Result<bool, ToolCallOutput> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(ToolCallOutput::invalid_params(format!(
+            "{key} must be a boolean"
+        ))),
+    }
+}
+
+fn optional_u64(
+    map: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<u64>, ToolCallOutput> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n.as_u64().map(Some).ok_or_else(|| {
+            ToolCallOutput::invalid_params(format!("{key} must be an integer >= 0"))
+        }),
+        Some(_) => Err(ToolCallOutput::invalid_params(format!(
+            "{key} must be an integer"
+        ))),
+    }
+}
+
+fn optional_i64(
+    map: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<i64>, ToolCallOutput> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| ToolCallOutput::invalid_params(format!("{key} must be an integer"))),
+        Some(_) => Err(ToolCallOutput::invalid_params(format!(
+            "{key} must be an integer"
+        ))),
+    }
+}
+
+fn validate_optional_number(
+    map: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<(), ToolCallOutput> {
+    match map.get(key) {
+        None | Some(Value::Null) | Some(Value::Number(_)) => Ok(()),
+        Some(_) => Err(ToolCallOutput::invalid_params(format!(
+            "{key} must be a number"
+        ))),
+    }
+}
+
+fn optional_string_array(
+    map: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<Vec<String>>, ToolCallOutput> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item.as_str() {
+                    Some(s) => out.push(s.to_string()),
+                    None => {
+                        return Err(ToolCallOutput::invalid_params(format!(
+                            "{key} items must be strings"
+                        )))
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(ToolCallOutput::invalid_params(format!(
+            "{key} must be an array of strings"
+        ))),
+    }
+}
+
+fn parse_renderer_mode(raw: &str) -> std::result::Result<RendererMode, ToolCallOutput> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(RendererMode::Auto),
+        "vulkan" => Ok(RendererMode::Vulkan),
+        "opengl3" => Ok(RendererMode::Opengl3),
+        "software_vulkan" => Ok(RendererMode::SoftwareVulkan),
+        "software_gl" => Ok(RendererMode::SoftwareGl),
+        other => Err(ToolCallOutput::invalid_params(format!(
+            "invalid renderer '{other}'; expected auto, vulkan, opengl3, software_vulkan, or software_gl"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn test_tool_definitions_contain_all_16_tools_with_schemas() {
+        let defs = tool_definitions();
+        assert_eq!(defs.len(), 16);
+
+        let expected: BTreeSet<&str> = [
+            "godot_launch",
+            "godot_list_sessions",
+            "godot_reload",
+            "godot_stop",
+            "godot_get_ui_tree",
+            "godot_audit_layout",
+            "godot_screenshot",
+            "godot_get_logs",
+            "godot_click",
+            "godot_type",
+            "godot_key",
+            "godot_scroll",
+            "godot_drag",
+            "godot_wait_until",
+            "godot_get_property",
+            "godot_call",
+        ]
+        .into_iter()
+        .collect();
+
+        let actual: BTreeSet<&str> = defs
+            .iter()
+            .map(|t| {
+                assert_eq!(t["inputSchema"]["type"], "object");
+                assert!(!t["description"].as_str().unwrap_or("").is_empty());
+                t["name"].as_str().unwrap()
+            })
+            .collect();
+
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_tool_validation_and_unknown_tool() {
+        let manager = SessionManager::new(None);
+
+        let unknown = dispatch_tool(&manager, "nope", json!({})).await;
+        assert!(unknown.is_error);
+        let payload: Value =
+            serde_json::from_str(unknown.content[0]["text"].as_str().unwrap()).expect("valid json");
+        assert_eq!(payload["error"], "unknown_tool");
+
+        let bad_args = dispatch_tool(&manager, "godot_list_sessions", json!(123)).await;
+        assert!(bad_args.is_error);
+
+        let empty_list = dispatch_tool(&manager, "godot_list_sessions", json!({})).await;
+        assert!(!empty_list.is_error);
+        let list_payload: Value =
+            serde_json::from_str(empty_list.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(list_payload["evidence_class"], "observed");
+        assert_eq!(list_payload["sessions"], json!([]));
+
+        let bad_call = dispatch_tool(
+            &manager,
+            "godot_call",
+            json!({ "node_path": "/root/A", "method": "foo", "args": "not-array" }),
+        )
+        .await;
+        assert!(bad_call.is_error);
+    }
+}
