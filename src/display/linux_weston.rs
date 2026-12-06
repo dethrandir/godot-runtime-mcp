@@ -144,6 +144,7 @@ impl LinuxWestonGlBackend {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 enum WestonAttemptFailure {
     RetryWithoutKiosk,
     Fatal(McpError),
@@ -187,6 +188,9 @@ impl DisplayBackend for LinuxWestonGlBackend {
         );
         let socket_path = runtime_dir.join(&socket_name);
 
+        // Use Weston's default desktop-shell rather than --shell=kiosk: Weston 14.0.2's
+        // kiosk-shell.so segfaults (SIGSEGV) when a second Wayland client connects after
+        // the first exits, which breaks warm-compositor hard_restart reloads.
         match self
             .start_attempt(
                 spec,
@@ -194,7 +198,7 @@ impl DisplayBackend for LinuxWestonGlBackend {
                 &socket_name,
                 &socket_path,
                 effective_renderer,
-                true,
+                false,
             )
             .await
         {
