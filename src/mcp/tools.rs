@@ -583,79 +583,61 @@ async fn handle_launch(
     config: Option<&AppConfig>,
     map: Map<String, Value>,
 ) -> ToolCallOutput {
-    let project_path = match require_non_empty_str(&map, "project_path") {
-        Ok(p) => PathBuf::from(p),
-        Err(out) => return out,
-    };
-    let scene = match optional_non_empty_str(&map, "scene") {
-        Ok(v) => v,
-        Err(out) => return out,
-    };
-    let godot_executable = match optional_non_empty_str(&map, "godot_executable") {
-        Ok(v) => v.map(PathBuf::from),
-        Err(out) => return out,
-    };
-    let default_resolution = config
-        .map(|c| c.display.default_resolution)
-        .unwrap_or_default();
-    let resolution = match optional_non_empty_str(&map, "resolution") {
-        Ok(Some(raw)) => match Resolution::parse(&raw) {
-            Ok(r) => r,
-            Err(err) => return ToolCallOutput::from_mcp_error(&err),
-        },
-        Ok(None) => default_resolution,
-        Err(out) => return out,
-    };
-    let locale = match optional_non_empty_str(&map, "locale") {
-        Ok(v) => v,
-        Err(out) => return out,
-    };
-    let default_renderer = config
-        .map(|c| c.display.preferred_renderer)
-        .unwrap_or(RendererMode::Auto);
-    let renderer = match optional_non_empty_str(&map, "renderer") {
-        Ok(Some(raw)) => match parse_renderer_mode(&raw) {
-            Ok(r) => r,
-            Err(out) => return out,
-        },
-        Ok(None) => default_renderer,
-        Err(out) => return out,
-    };
-    let gpu_index = match optional_u64(&map, "gpu_index") {
-        Ok(Some(n)) => match u32::try_from(n) {
-            Ok(idx) => Some(idx),
-            Err(_) => return ToolCallOutput::invalid_params("gpu_index exceeds u32 range"),
-        },
-        Ok(None) => None,
-        Err(out) => return out,
-    };
-    let default_isolated = config.map(|c| c.session.isolated_user_dir).unwrap_or(true);
-    let isolated_user_dir = match optional_bool(&map, "isolated_user_dir", default_isolated) {
-        Ok(v) => v,
-        Err(out) => return out,
-    };
-    let auto_import = match optional_bool(&map, "auto_import", false) {
-        Ok(v) => v,
-        Err(out) => return out,
-    };
-    let extra_args = match optional_string_array(&map, "extra_args") {
-        Ok(Some(v)) => v,
-        Ok(None) => Vec::new(),
-        Err(out) => return out,
-    };
-    let default_timeout = config
-        .map(|c| c.session.launch_timeout_ms)
-        .unwrap_or(30_000);
-    let launch_timeout_ms = match optional_u64(&map, "launch_timeout_ms") {
-        Ok(Some(0)) => {
-            return ToolCallOutput::invalid_params("launch_timeout_ms must be >= 1");
-        }
-        Ok(Some(v)) => v,
-        Ok(None) => default_timeout,
+    let opts = match parse_launch_options(config, map) {
+        Ok(o) => o,
         Err(out) => return out,
     };
 
-    let opts = LaunchOptions {
+    match manager.launch(opts).await {
+        Ok(info) => session_info_output(&info),
+        Err(err) => ToolCallOutput::from_mcp_error(&err),
+    }
+}
+
+fn parse_launch_options(
+    config: Option<&AppConfig>,
+    map: Map<String, Value>,
+) -> std::result::Result<LaunchOptions, ToolCallOutput> {
+    let project_path = require_non_empty_str(&map, "project_path").map(PathBuf::from)?;
+    let scene = optional_non_empty_str(&map, "scene")?;
+    let godot_executable = optional_non_empty_str(&map, "godot_executable")?.map(PathBuf::from);
+    let default_resolution = config
+        .map(|c| c.display.default_resolution)
+        .unwrap_or_default();
+    let resolution = match optional_non_empty_str(&map, "resolution")? {
+        Some(raw) => Resolution::parse(&raw).map_err(|err| ToolCallOutput::from_mcp_error(&err))?,
+        None => default_resolution,
+    };
+    let locale = optional_non_empty_str(&map, "locale")?;
+    let renderer = match optional_non_empty_str(&map, "renderer")? {
+        Some(raw) => parse_renderer_mode(&raw)?,
+        None => RendererMode::Auto,
+    };
+    let gpu_index = match optional_u64(&map, "gpu_index")? {
+        Some(n) => Some(
+            u32::try_from(n)
+                .map_err(|_| ToolCallOutput::invalid_params("gpu_index exceeds u32 range"))?,
+        ),
+        None => None,
+    };
+    let default_isolated = config.map(|c| c.session.isolated_user_dir).unwrap_or(true);
+    let isolated_user_dir = optional_bool(&map, "isolated_user_dir", default_isolated)?;
+    let auto_import = optional_bool(&map, "auto_import", false)?;
+    let extra_args = optional_string_array(&map, "extra_args")?.unwrap_or_default();
+    let default_timeout = config
+        .map(|c| c.session.launch_timeout_ms)
+        .unwrap_or(30_000);
+    let launch_timeout_ms = match optional_u64(&map, "launch_timeout_ms")? {
+        Some(0) => {
+            return Err(ToolCallOutput::invalid_params(
+                "launch_timeout_ms must be >= 1",
+            ));
+        }
+        Some(v) => v,
+        None => default_timeout,
+    };
+
+    Ok(LaunchOptions {
         project_path,
         scene,
         godot_executable,
@@ -667,12 +649,7 @@ async fn handle_launch(
         auto_import,
         extra_args,
         launch_timeout_ms,
-    };
-
-    match manager.launch(opts).await {
-        Ok(info) => session_info_output(&info),
-        Err(err) => ToolCallOutput::from_mcp_error(&err),
-    }
+    })
 }
 
 async fn handle_list_sessions(manager: &SessionManager) -> ToolCallOutput {
@@ -1489,5 +1466,110 @@ mod tests {
         let wait_err: Value =
             serde_json::from_str(wait_too_large.content[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(wait_err["error"], "invalid_params");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_launch_omitted_or_auto_renderer_keeps_auto_and_respects_config_preference_with_cascade()
+    {
+        use crate::config::{BackendKind, DisplayConfig};
+        use crate::display::{plan_backend_attempts_with_preferred, BackendAttempt};
+
+        let weston_cfg = AppConfig {
+            display: DisplayConfig {
+                preferred_backend: BackendKind::LinuxWestonGl,
+                preferred_renderer: RendererMode::Vulkan,
+                ..DisplayConfig::default()
+            },
+            ..AppConfig::default()
+        };
+
+        let omitted_map = serde_json::from_value(json!({
+            "project_path": "/tmp/proj"
+        }))
+        .unwrap();
+        let omitted_opts = parse_launch_options(Some(&weston_cfg), omitted_map).unwrap();
+        assert_eq!(omitted_opts.renderer, RendererMode::Auto);
+
+        let auto_map = serde_json::from_value(json!({
+            "project_path": "/tmp/proj",
+            "renderer": "auto"
+        }))
+        .unwrap();
+        let auto_opts = parse_launch_options(Some(&weston_cfg), auto_map).unwrap();
+        assert_eq!(auto_opts.renderer, RendererMode::Auto);
+
+        assert_eq!(
+            plan_backend_attempts_with_preferred(
+                weston_cfg.display.preferred_backend,
+                weston_cfg.display.preferred_renderer,
+                omitted_opts.renderer,
+            ),
+            vec![
+                BackendAttempt {
+                    backend: BackendKind::LinuxWestonGl,
+                    renderer: RendererMode::Vulkan,
+                },
+                BackendAttempt {
+                    backend: BackendKind::LinuxWestonGl,
+                    renderer: RendererMode::Opengl3,
+                },
+                BackendAttempt {
+                    backend: BackendKind::LinuxXvfb,
+                    renderer: RendererMode::SoftwareGl,
+                },
+                BackendAttempt {
+                    backend: BackendKind::LinuxXvfb,
+                    renderer: RendererMode::SoftwareVulkan,
+                },
+            ]
+        );
+
+        let xvfb_cfg = AppConfig {
+            display: DisplayConfig {
+                preferred_backend: BackendKind::LinuxXvfb,
+                preferred_renderer: RendererMode::SoftwareGl,
+                ..DisplayConfig::default()
+            },
+            ..AppConfig::default()
+        };
+        let xvfb_map = serde_json::from_value(json!({
+            "project_path": "/tmp/proj"
+        }))
+        .unwrap();
+        let xvfb_opts = parse_launch_options(Some(&xvfb_cfg), xvfb_map).unwrap();
+        assert_eq!(xvfb_opts.renderer, RendererMode::Auto);
+        let xvfb_attempts = plan_backend_attempts_with_preferred(
+            xvfb_cfg.display.preferred_backend,
+            xvfb_cfg.display.preferred_renderer,
+            xvfb_opts.renderer,
+        );
+        assert_eq!(
+            xvfb_attempts[0],
+            BackendAttempt {
+                backend: BackendKind::LinuxXvfb,
+                renderer: RendererMode::SoftwareGl,
+            }
+        );
+        assert!(xvfb_attempts.len() > 1);
+
+        let explicit_map = serde_json::from_value(json!({
+            "project_path": "/tmp/proj",
+            "renderer": "vulkan"
+        }))
+        .unwrap();
+        let explicit_opts = parse_launch_options(Some(&weston_cfg), explicit_map).unwrap();
+        assert_eq!(explicit_opts.renderer, RendererMode::Vulkan);
+        assert_eq!(
+            plan_backend_attempts_with_preferred(
+                weston_cfg.display.preferred_backend,
+                weston_cfg.display.preferred_renderer,
+                explicit_opts.renderer,
+            ),
+            vec![BackendAttempt {
+                backend: BackendKind::LinuxWestonGl,
+                renderer: RendererMode::Vulkan,
+            }]
+        );
     }
 }

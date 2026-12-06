@@ -59,7 +59,7 @@ npx skills add dethrandir/godot-runtime-mcp
 | `probe` | Run the embedded smoke probe across backend/renderer candidates | `--all`, `--godot <PATH>`, `--json` |
 | `serve` | Start the MCP JSON-RPC server over stdio | — |
 
-Configuration is stored in your user config directory (typically `~/.config/godot-runtime-mcp/config.toml`). Godot discovery checks `--godot`, `GODOT_RUNTIME_MCP_GODOT`, `GODOT`, `config.toml`, `PATH`, Steam installs, and Flatpak installs.
+Configuration is stored in your user config directory (typically `~/.config/godot-runtime-mcp/config.toml`). Godot resolution checks `--godot` -> `GODOT_RUNTIME_MCP_GODOT` -> `config.toml` -> auto-discovery (`GODOT`, `PATH`, Steam installs, Flatpak installs).
 
 ### Supported Coding Agents (`setup`)
 
@@ -103,7 +103,7 @@ Configuration is stored in your user config directory (typically `~/.config/godo
 
 ### Evidence & Provenance
 
-Observation and lifecycle tools emit `"evidence_class": "observed"`, GUI input tools (`godot_click`, `godot_type`, `godot_key`, `godot_scroll`, `godot_drag`) emit `"evidence_class": "gui_input"`, and both keep `"session_mutated": false`. Calling `godot_call` flips the session's `session_mutated` flag to `true` and reports `"evidence_class": "state_mutated"`. Subsequent `godot_screenshot` and `godot_list_sessions` responses include `session_mutated` so agents know whether runtime state was altered outside normal user input; `godot_reload` with `hard_restart: true` resets `session_mutated` back to `false`.
+Observation and lifecycle tools emit `"evidence_class": "observed"` and GUI input tools (`godot_click`, `godot_type`, `godot_key`, `godot_scroll`, `godot_drag`) emit `"evidence_class": "gui_input"`; neither mutates session state. Calling `godot_call` flips the session's `session_mutated` flag to `true` and reports `"evidence_class": "state_mutated"`. Session-status (`godot_launch`, `godot_list_sessions`, `godot_reload`), `godot_screenshot`, and `godot_call` payloads report `session_mutated` so agents know whether runtime state was altered outside normal user input; `godot_reload` with `hard_restart: true` resets `session_mutated` back to `false`.
 
 ## Architecture
 

@@ -430,6 +430,7 @@ fn is_wsi_or_surface_error(err: &McpError) -> bool {
             if lower.contains("failed to spawn weston")
                 || lower.contains("weston exited early")
                 || lower.contains("timed out waiting for weston")
+                || lower.contains("weston did not create ready socket")
                 || lower.contains("failed to spawn xvfb")
                 || lower.contains("xvfb exited early")
             {
@@ -551,6 +552,9 @@ mod tests {
     fn test_is_wsi_or_surface_error_distinguishes_missing_compositor() {
         assert!(!is_wsi_or_surface_error(&McpError::DisplayBackend(
             "failed to spawn weston: No such file or directory".into()
+        )));
+        assert!(!is_wsi_or_surface_error(&McpError::DisplayBackend(
+            "weston did not create ready socket /tmp/godot-mcp-123 within 5s: ".into()
         )));
         assert!(is_wsi_or_surface_error(&McpError::DisplayBackend(
             "Godot exited during startup: VK_ERROR_SURFACE_LOST_KHR".into()

@@ -17,8 +17,8 @@ use tokio::task::JoinHandle;
 use crate::bridge::{BridgeClient, BridgeHello, BridgeListener};
 use crate::config::{resolve_godot_executable, AppConfig, BackendKind, RendererMode, Resolution};
 use crate::display::{
-    create_backend, host_display_env_remove, plan_backend_attempts, BackendAttempt, DisplayBackend,
-    DisplayLaunchContext, DisplaySpec, GodotCommandSpec,
+    create_backend, host_display_env_remove, plan_backend_attempts_with_preferred, BackendAttempt,
+    DisplayBackend, DisplayLaunchContext, DisplaySpec, GodotCommandSpec,
 };
 use crate::error::{McpError, Result};
 
@@ -320,6 +320,11 @@ impl SessionManager {
             .as_ref()
             .map(|c| c.display.preferred_backend)
             .unwrap_or(BackendKind::Auto);
+        let preferred_renderer = self
+            .config
+            .as_ref()
+            .map(|c| c.display.preferred_renderer)
+            .unwrap_or(RendererMode::Auto);
         let configured_gpu_index = opts
             .gpu_index
             .or_else(|| self.config.as_ref().and_then(|c| c.display.gpu_index));
@@ -336,7 +341,11 @@ impl SessionManager {
         );
 
         let attempts = expand_launch_attempts(
-            plan_backend_attempts(preferred_backend, opts.renderer),
+            plan_backend_attempts_with_preferred(
+                preferred_backend,
+                preferred_renderer,
+                opts.renderer,
+            ),
             configured_gpu_index,
         );
         let allow_cascade = opts.renderer == RendererMode::Auto;
@@ -1477,7 +1486,11 @@ mod tests {
 
     #[test]
     fn test_expand_launch_attempts_adds_gpu_zero_only_when_unset() {
-        let base = plan_backend_attempts(BackendKind::Auto, RendererMode::Auto);
+        let base = plan_backend_attempts_with_preferred(
+            BackendKind::Auto,
+            RendererMode::Auto,
+            RendererMode::Auto,
+        );
         let expanded = expand_launch_attempts(base.clone(), None);
         assert_eq!(expanded[0].gpu_index, None);
         assert_eq!(expanded[1].backend, BackendKind::LinuxWestonGl);

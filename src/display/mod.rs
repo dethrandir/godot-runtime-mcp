@@ -65,55 +65,103 @@ pub struct BackendAttempt {
     pub renderer: RendererMode,
 }
 
+#[cfg(target_os = "linux")]
+const LINUX_FALLBACK_TIERS: [BackendAttempt; 4] = [
+    BackendAttempt {
+        backend: BackendKind::LinuxWestonGl,
+        renderer: RendererMode::Vulkan,
+    },
+    BackendAttempt {
+        backend: BackendKind::LinuxWestonGl,
+        renderer: RendererMode::Opengl3,
+    },
+    BackendAttempt {
+        backend: BackendKind::LinuxXvfb,
+        renderer: RendererMode::SoftwareGl,
+    },
+    BackendAttempt {
+        backend: BackendKind::LinuxXvfb,
+        renderer: RendererMode::SoftwareVulkan,
+    },
+];
+
 pub fn plan_backend_attempts(
     preferred_backend: BackendKind,
     requested_renderer: RendererMode,
 ) -> Vec<BackendAttempt> {
+    plan_backend_attempts_with_preferred(preferred_backend, RendererMode::Auto, requested_renderer)
+}
+
+pub fn plan_backend_attempts_with_preferred(
+    preferred_backend: BackendKind,
+    preferred_renderer: RendererMode,
+    requested_renderer: RendererMode,
+) -> Vec<BackendAttempt> {
     #[cfg(target_os = "linux")]
     {
+        if requested_renderer == RendererMode::Auto {
+            if preferred_backend == BackendKind::Win32Desktop {
+                let renderer = if preferred_renderer == RendererMode::Auto {
+                    RendererMode::Auto
+                } else {
+                    preferred_renderer
+                };
+                return vec![BackendAttempt {
+                    backend: BackendKind::Win32Desktop,
+                    renderer,
+                }];
+            }
+
+            let first = match (preferred_backend, preferred_renderer) {
+                (_, RendererMode::SoftwareGl) => BackendAttempt {
+                    backend: BackendKind::LinuxXvfb,
+                    renderer: RendererMode::SoftwareGl,
+                },
+                (_, RendererMode::SoftwareVulkan) => BackendAttempt {
+                    backend: BackendKind::LinuxXvfb,
+                    renderer: RendererMode::SoftwareVulkan,
+                },
+                (BackendKind::LinuxXvfb, RendererMode::Auto) => BackendAttempt {
+                    backend: BackendKind::LinuxXvfb,
+                    renderer: RendererMode::SoftwareGl,
+                },
+                (
+                    BackendKind::LinuxXvfb,
+                    renderer @ (RendererMode::Vulkan | RendererMode::Opengl3),
+                ) => BackendAttempt {
+                    backend: BackendKind::LinuxXvfb,
+                    renderer,
+                },
+                (BackendKind::Auto | BackendKind::LinuxWestonGl, RendererMode::Auto) => {
+                    BackendAttempt {
+                        backend: BackendKind::LinuxWestonGl,
+                        renderer: RendererMode::Vulkan,
+                    }
+                }
+                (
+                    BackendKind::Auto | BackendKind::LinuxWestonGl,
+                    renderer @ (RendererMode::Vulkan | RendererMode::Opengl3),
+                ) => BackendAttempt {
+                    backend: BackendKind::LinuxWestonGl,
+                    renderer,
+                },
+                (BackendKind::Win32Desktop, _) => unreachable!(),
+            };
+
+            let mut attempts = vec![first];
+            for tier in LINUX_FALLBACK_TIERS {
+                if !attempts.contains(&tier) {
+                    attempts.push(tier);
+                }
+            }
+            return attempts;
+        }
+
         match (preferred_backend, requested_renderer) {
             (BackendKind::Win32Desktop, _) => vec![BackendAttempt {
                 backend: BackendKind::Win32Desktop,
                 renderer: requested_renderer,
             }],
-            (BackendKind::Auto, RendererMode::Auto) => vec![
-                BackendAttempt {
-                    backend: BackendKind::LinuxWestonGl,
-                    renderer: RendererMode::Vulkan,
-                },
-                BackendAttempt {
-                    backend: BackendKind::LinuxWestonGl,
-                    renderer: RendererMode::Opengl3,
-                },
-                BackendAttempt {
-                    backend: BackendKind::LinuxXvfb,
-                    renderer: RendererMode::SoftwareGl,
-                },
-                BackendAttempt {
-                    backend: BackendKind::LinuxXvfb,
-                    renderer: RendererMode::SoftwareVulkan,
-                },
-            ],
-            (BackendKind::LinuxWestonGl, RendererMode::Auto) => vec![
-                BackendAttempt {
-                    backend: BackendKind::LinuxWestonGl,
-                    renderer: RendererMode::Vulkan,
-                },
-                BackendAttempt {
-                    backend: BackendKind::LinuxWestonGl,
-                    renderer: RendererMode::Opengl3,
-                },
-            ],
-            (BackendKind::LinuxXvfb, RendererMode::Auto) => vec![
-                BackendAttempt {
-                    backend: BackendKind::LinuxXvfb,
-                    renderer: RendererMode::SoftwareGl,
-                },
-                BackendAttempt {
-                    backend: BackendKind::LinuxXvfb,
-                    renderer: RendererMode::SoftwareVulkan,
-                },
-            ],
             (
                 BackendKind::Auto | BackendKind::LinuxWestonGl | BackendKind::LinuxXvfb,
                 RendererMode::SoftwareGl,
@@ -148,6 +196,7 @@ pub fn plan_backend_attempts(
                 backend: BackendKind::LinuxXvfb,
                 renderer: RendererMode::Opengl3,
             }],
+            (_, RendererMode::Auto) => unreachable!(),
         }
     }
 
@@ -157,17 +206,24 @@ pub fn plan_backend_attempts(
             BackendKind::Auto => BackendKind::Win32Desktop,
             other => other,
         };
-        vec![BackendAttempt {
-            backend,
-            renderer: requested_renderer,
-        }]
+        let renderer = if requested_renderer == RendererMode::Auto {
+            preferred_renderer
+        } else {
+            requested_renderer
+        };
+        vec![BackendAttempt { backend, renderer }]
     }
 
     #[cfg(not(any(target_os = "linux", windows)))]
     {
+        let renderer = if requested_renderer == RendererMode::Auto {
+            preferred_renderer
+        } else {
+            requested_renderer
+        };
         vec![BackendAttempt {
             backend: preferred_backend,
-            renderer: requested_renderer,
+            renderer,
         }]
     }
 }
@@ -375,6 +431,85 @@ mod tests {
     #[test]
     fn test_plan_explicit_vulkan_does_not_downgrade() {
         let attempts = plan_backend_attempts(BackendKind::LinuxWestonGl, RendererMode::Vulkan);
+        assert_eq!(
+            attempts,
+            vec![BackendAttempt {
+                backend: BackendKind::LinuxWestonGl,
+                renderer: RendererMode::Vulkan,
+            }]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_plan_with_preferred_init_weston_vulkan_still_cascades() {
+        let attempts = plan_backend_attempts_with_preferred(
+            BackendKind::LinuxWestonGl,
+            RendererMode::Vulkan,
+            RendererMode::Auto,
+        );
+        assert_eq!(
+            attempts,
+            vec![
+                BackendAttempt {
+                    backend: BackendKind::LinuxWestonGl,
+                    renderer: RendererMode::Vulkan,
+                },
+                BackendAttempt {
+                    backend: BackendKind::LinuxWestonGl,
+                    renderer: RendererMode::Opengl3,
+                },
+                BackendAttempt {
+                    backend: BackendKind::LinuxXvfb,
+                    renderer: RendererMode::SoftwareGl,
+                },
+                BackendAttempt {
+                    backend: BackendKind::LinuxXvfb,
+                    renderer: RendererMode::SoftwareVulkan,
+                },
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_plan_with_preferred_init_xvfb_software_gl_tries_preferred_first_with_fallbacks() {
+        let attempts = plan_backend_attempts_with_preferred(
+            BackendKind::LinuxXvfb,
+            RendererMode::SoftwareGl,
+            RendererMode::Auto,
+        );
+        assert_eq!(
+            attempts,
+            vec![
+                BackendAttempt {
+                    backend: BackendKind::LinuxXvfb,
+                    renderer: RendererMode::SoftwareGl,
+                },
+                BackendAttempt {
+                    backend: BackendKind::LinuxWestonGl,
+                    renderer: RendererMode::Vulkan,
+                },
+                BackendAttempt {
+                    backend: BackendKind::LinuxWestonGl,
+                    renderer: RendererMode::Opengl3,
+                },
+                BackendAttempt {
+                    backend: BackendKind::LinuxXvfb,
+                    renderer: RendererMode::SoftwareVulkan,
+                },
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_plan_with_preferred_explicit_vulkan_does_not_downgrade() {
+        let attempts = plan_backend_attempts_with_preferred(
+            BackendKind::LinuxWestonGl,
+            RendererMode::Opengl3,
+            RendererMode::Vulkan,
+        );
         assert_eq!(
             attempts,
             vec![BackendAttempt {
