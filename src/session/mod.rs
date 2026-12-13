@@ -947,6 +947,8 @@ fn attach_evidence_class(method: &str, mutates_state: bool, result: &mut Value) 
         "click" | "hover" | "type" | "key" | "scroll" | "drag"
     ) {
         "gui_input"
+    } else if method == "inspect_3d" {
+        "inspection_camera"
     } else {
         "observed"
     };
@@ -1551,6 +1553,10 @@ mod tests {
         let mut call_val = json!({ "result": null });
         attach_evidence_class("call", true, &mut call_val);
         assert_eq!(call_val["evidence_class"], "state_mutated");
+
+        let mut inspect_val = json!({ "path": "/tmp/inspect.png" });
+        attach_evidence_class("inspect_3d", false, &mut inspect_val);
+        assert_eq!(inspect_val["evidence_class"], "inspection_camera");
     }
 
     #[test]

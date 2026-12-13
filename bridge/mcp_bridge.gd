@@ -206,10 +206,14 @@ func _dispatch(req: Dictionary) -> void:
 	match method:
 		"get_ui_tree":
 			outcome = _handle_get_ui_tree(params)
+		"get_scene_tree":
+			outcome = _handle_get_scene_tree(params)
 		"audit_layout":
 			outcome = _handle_audit_layout(params)
 		"screenshot":
 			outcome = await _handle_screenshot(params)
+		"inspect_3d":
+			outcome = await _handle_inspect_3d(params)
 		"click":
 			outcome = await _handle_click(params)
 		"hover":
@@ -947,6 +951,227 @@ func _handle_get_ui_tree(params: Dictionary) -> Dictionary:
 	})
 
 
+func _vec3_to_array(v: Vector3) -> Array[float]:
+	return [v.x, v.y, v.z]
+
+
+func _transform_aabb_world(xform: Transform3D, local_aabb: AABB) -> AABB:
+	var p: Vector3 = local_aabb.position
+	var e: Vector3 = local_aabb.position + local_aabb.size
+	var corners: Array[Vector3] = [
+		Vector3(p.x, p.y, p.z),
+		Vector3(e.x, p.y, p.z),
+		Vector3(p.x, e.y, p.z),
+		Vector3(e.x, e.y, p.z),
+		Vector3(p.x, p.y, e.z),
+		Vector3(e.x, p.y, e.z),
+		Vector3(p.x, e.y, e.z),
+		Vector3(e.x, e.y, e.z),
+	]
+	var first_world: Vector3 = xform * corners[0]
+	var min_v: Vector3 = first_world
+	var max_v: Vector3 = first_world
+	for i in range(1, corners.size()):
+		var w: Vector3 = xform * corners[i]
+		min_v = Vector3(minf(min_v.x, w.x), minf(min_v.y, w.y), minf(min_v.z, w.z))
+		max_v = Vector3(maxf(max_v.x, w.x), maxf(max_v.y, w.y), maxf(max_v.z, w.z))
+	return AABB(min_v, max_v - min_v)
+
+
+func _collect_subtree_world_aabb(node: Node, state: Dictionary) -> void:
+	if node is VisualInstance3D:
+		var vi: VisualInstance3D = node
+		var local_aabb: AABB = vi.get_aabb()
+		if local_aabb.size != Vector3.ZERO:
+			var world_aabb: AABB = _transform_aabb_world(vi.global_transform, local_aabb)
+			var w_end: Vector3 = world_aabb.position + world_aabb.size
+			if not bool(state["valid"]):
+				state["valid"] = true
+				state["min_v"] = world_aabb.position
+				state["max_v"] = w_end
+			else:
+				var cur_min: Vector3 = state["min_v"]
+				var cur_max: Vector3 = state["max_v"]
+				state["min_v"] = Vector3(
+					minf(cur_min.x, world_aabb.position.x),
+					minf(cur_min.y, world_aabb.position.y),
+					minf(cur_min.z, world_aabb.position.z)
+				)
+				state["max_v"] = Vector3(
+					maxf(cur_max.x, w_end.x),
+					maxf(cur_max.y, w_end.y),
+					maxf(cur_max.z, w_end.z)
+				)
+	for child in node.get_children():
+		_collect_subtree_world_aabb(child, state)
+
+
+func _compute_subtree_world_aabb(node: Node) -> Dictionary:
+	var state: Dictionary = {
+		"valid": false,
+		"min_v": Vector3.ZERO,
+		"max_v": Vector3.ZERO,
+	}
+	_collect_subtree_world_aabb(node, state)
+	if not bool(state["valid"]):
+		return {"valid": false, "aabb": AABB()}
+	var min_v: Vector3 = state["min_v"]
+	var max_v: Vector3 = state["max_v"]
+	return {"valid": true, "aabb": AABB(min_v, max_v - min_v)}
+
+
+func _camera_projection_name(proj: Camera3D.ProjectionType) -> String:
+	match proj:
+		Camera3D.PROJECTION_PERSPECTIVE:
+			return "perspective"
+		Camera3D.PROJECTION_ORTHOGONAL:
+			return "orthogonal"
+		Camera3D.PROJECTION_FRUSTUM:
+			return "frustum"
+		_:
+			return "unknown"
+
+
+func _serialize_scene_node(node: Node) -> Dictionary:
+	var entry: Dictionary = {
+		"path": str(node.get_path()),
+		"name": str(node.name),
+		"class": node.get_class(),
+		"children": [],
+	}
+	if node is Node3D:
+		var n3d: Node3D = node
+		entry["visible"] = n3d.is_visible_in_tree()
+		entry["global_position"] = _vec3_to_array(n3d.global_position)
+		entry["global_rotation_deg"] = _vec3_to_array(n3d.global_rotation_degrees)
+		entry["scale"] = _vec3_to_array(n3d.scale)
+	elif node is CanvasItem:
+		entry["visible"] = (node as CanvasItem).is_visible_in_tree()
+	elif node is CanvasLayer:
+		entry["visible"] = (node as CanvasLayer).visible
+
+	if node is VisualInstance3D:
+		var vi: VisualInstance3D = node
+		var world_aabb: AABB = _transform_aabb_world(vi.global_transform, vi.get_aabb())
+		entry["aabb"] = {
+			"position": _vec3_to_array(world_aabb.position),
+			"size": _vec3_to_array(world_aabb.size),
+			"center": _vec3_to_array(world_aabb.get_center()),
+		}
+
+	if node is Camera3D:
+		var cam: Camera3D = node
+		entry["current"] = cam.current
+		entry["fov"] = cam.fov
+		entry["near"] = cam.near
+		entry["far"] = cam.far
+		entry["projection"] = _camera_projection_name(cam.projection)
+
+	return entry
+
+
+func _walk_scene_tree(
+	node: Node,
+	depth: int,
+	max_depth: int,
+	node_type: String,
+	name_filter: String,
+	max_nodes: int,
+	state: Dictionary
+) -> Array[Dictionary]:
+	var results: Array[Dictionary] = []
+	if depth > max_depth:
+		return results
+
+	var matches_type: bool = node_type.is_empty() or node.is_class(node_type)
+	var matches_name: bool = name_filter.is_empty() or str(node.name).to_lower().contains(name_filter)
+	var include_self: bool = matches_type and matches_name
+
+	if include_self:
+		if int(state.get("count", 0)) >= max_nodes:
+			state["truncated"] = true
+			return results
+		state["count"] = int(state.get("count", 0)) + 1
+
+	var child_entries: Array[Dictionary] = []
+	if depth < max_depth:
+		for child in node.get_children():
+			child_entries.append_array(
+				_walk_scene_tree(
+					child,
+					depth + 1,
+					max_depth,
+					node_type,
+					name_filter,
+					max_nodes,
+					state
+				)
+			)
+			if bool(state.get("truncated", false)):
+				break
+
+	if not include_self:
+		return child_entries
+
+	var entry: Dictionary = _serialize_scene_node(node)
+	entry["children"] = child_entries
+	results.append(entry)
+	return results
+
+
+func _handle_get_scene_tree(params: Dictionary) -> Dictionary:
+	var root_path: String = "/root"
+	if params.has("root_path") and params["root_path"] != null:
+		var rp: String = str(params["root_path"]).strip_edges()
+		if not rp.is_empty():
+			root_path = rp
+
+	var max_depth: int = int(params.get("max_depth", 12))
+	if max_depth < 1:
+		return _err(ERR_INVALID_PARAMS, "max_depth must be >= 1")
+
+	var max_nodes: int = 250
+	if params.has("max_nodes") and params["max_nodes"] != null:
+		max_nodes = int(params["max_nodes"])
+		if max_nodes < 1:
+			return _err(ERR_INVALID_PARAMS, "max_nodes must be >= 1")
+
+	var node_type: String = ""
+	if params.has("node_type") and params["node_type"] != null:
+		node_type = str(params["node_type"]).strip_edges()
+
+	var name_filter: String = ""
+	if params.has("name_filter") and params["name_filter"] != null:
+		name_filter = str(params["name_filter"]).to_lower()
+
+	var root_node: Node = _find_node(root_path)
+	if root_node == null:
+		return _err(ERR_NODE_NOT_FOUND, "root_path not found: %s" % root_path)
+
+	var state: Dictionary = {"count": 0, "truncated": false}
+	var entries: Array[Dictionary] = _walk_scene_tree(
+		root_node,
+		0,
+		max_depth,
+		node_type,
+		name_filter,
+		max_nodes,
+		state
+	)
+
+	var tree_val: Dictionary = {}
+	if entries.size() == 1 and str(entries[0].get("path", "")) == str(root_node.get_path()):
+		tree_val = entries[0]
+	else:
+		tree_val = _serialize_scene_node(root_node)
+		tree_val["children"] = entries
+
+	return _ok({
+		"truncated": bool(state["truncated"]),
+		"tree": tree_val,
+	})
+
+
 func _is_rect_in_viewport(r: Rect2, win_w: float, win_h: float) -> bool:
 	return (
 		r.position.x >= -VIEWPORT_TOLERANCE_PX
@@ -1177,11 +1402,7 @@ func _handle_screenshot(params: Dictionary) -> Dictionary:
 		img = img.get_region(crop_i)
 		crop_rect_json = [rx, ry, rw, rh]
 
-	var base_dir: String = output_path.get_base_dir()
-	if not base_dir.is_empty():
-		DirAccess.make_dir_recursive_absolute(base_dir)
-
-	var save_err: Error = img.save_png(output_path)
+	var save_err: Error = _save_image_png(img, output_path)
 	if save_err != OK:
 		return _err(ERR_SAVE_FAILED, "Failed to save screenshot PNG to '%s' (error %d)" % [output_path, save_err])
 
@@ -1191,6 +1412,213 @@ func _handle_screenshot(params: Dictionary) -> Dictionary:
 		"viewport_size": _get_viewport_size(),
 		"window_size": _get_window_size(),
 		"crop_rect": crop_rect_json,
+	})
+
+
+func _save_image_png(img: Image, output_path: String) -> Error:
+	var base_dir: String = output_path.get_base_dir()
+	if not base_dir.is_empty():
+		DirAccess.make_dir_recursive_absolute(base_dir)
+	return img.save_png(output_path)
+
+
+func _handle_inspect_3d(params: Dictionary) -> Dictionary:
+	var output_path: String = str(params.get("output_path", "")).strip_edges()
+	if output_path.is_empty():
+		return _err(ERR_INVALID_PARAMS, "output_path is required")
+
+	var node_path: String = ""
+	if params.has("node_path") and params["node_path"] != null:
+		node_path = str(params["node_path"]).strip_edges()
+	var has_node_path: bool = not node_path.is_empty()
+	var has_target: bool = params.has("target") and params["target"] != null
+
+	if not has_node_path and not has_target:
+		return _err(ERR_INVALID_PARAMS, "inspect_3d requires node_path or target")
+
+	var target_vec: Vector3 = Vector3.ZERO
+	var auto_distance: float = 3.0
+
+	if has_node_path:
+		var target_node: Node = _find_node(node_path)
+		if target_node == null:
+			return _err(ERR_NODE_NOT_FOUND, "node_path not found: %s" % node_path)
+		if not (target_node is Node3D):
+			return _err(ERR_INVALID_NODE_TYPE, "node_path is not a Node3D: %s (%s)" % [node_path, target_node.get_class()])
+		var n3d: Node3D = target_node
+		var aabb_res: Dictionary = _compute_subtree_world_aabb(n3d)
+		if bool(aabb_res.get("valid", false)):
+			var aabb: AABB = aabb_res["aabb"]
+			target_vec = aabb.get_center()
+			auto_distance = maxf(aabb.size.length() * 1.4, 0.25)
+		else:
+			target_vec = n3d.global_position
+			auto_distance = 3.0
+
+	if has_target:
+		var raw_target: Variant = params["target"]
+		if not (raw_target is Array) or (raw_target as Array).size() != 3:
+			return _err(ERR_INVALID_PARAMS, "target must be a 3-element numeric array [x, y, z]")
+		var arr: Array = raw_target
+		var coords: Array[float] = []
+		for item in arr:
+			if not (item is int or item is float):
+				return _err(ERR_INVALID_PARAMS, "target elements must be finite numbers")
+			var val: float = float(item)
+			if not is_finite(val):
+				return _err(ERR_INVALID_PARAMS, "target elements must be finite numbers")
+			coords.append(val)
+		target_vec = Vector3(coords[0], coords[1], coords[2])
+
+	var distance: float = auto_distance
+	if params.has("distance") and params["distance"] != null:
+		var raw_dist: Variant = params["distance"]
+		if not (raw_dist is int or raw_dist is float) or not is_finite(float(raw_dist)):
+			return _err(ERR_INVALID_PARAMS, "distance must be a finite number > 0")
+		distance = float(raw_dist)
+		if distance <= 0.0:
+			return _err(ERR_INVALID_PARAMS, "distance must be > 0")
+
+	var yaw_deg: float = 35.0
+	if params.has("yaw_deg") and params["yaw_deg"] != null:
+		var raw_yaw: Variant = params["yaw_deg"]
+		if not (raw_yaw is int or raw_yaw is float) or not is_finite(float(raw_yaw)):
+			return _err(ERR_INVALID_PARAMS, "yaw_deg must be a finite number")
+		yaw_deg = float(raw_yaw)
+
+	var pitch_deg: float = 25.0
+	if params.has("pitch_deg") and params["pitch_deg"] != null:
+		var raw_pitch: Variant = params["pitch_deg"]
+		if not (raw_pitch is int or raw_pitch is float) or not is_finite(float(raw_pitch)):
+			return _err(ERR_INVALID_PARAMS, "pitch_deg must be a finite number")
+		pitch_deg = clampf(float(raw_pitch), -89.9, 89.9)
+
+	var fov: float = 50.0
+	if params.has("fov") and params["fov"] != null:
+		var raw_fov: Variant = params["fov"]
+		if not (raw_fov is int or raw_fov is float) or not is_finite(float(raw_fov)):
+			return _err(ERR_INVALID_PARAMS, "fov must be a finite number in (1.0, 179.0)")
+		fov = float(raw_fov)
+		if fov <= 1.0 or fov >= 179.0:
+			return _err(ERR_INVALID_PARAMS, "fov must be strictly between 1.0 and 179.0")
+
+	var near: float = 0.05
+	if params.has("near") and params["near"] != null:
+		var raw_near: Variant = params["near"]
+		if not (raw_near is int or raw_near is float) or not is_finite(float(raw_near)):
+			return _err(ERR_INVALID_PARAMS, "near must be a finite number > 0")
+		near = float(raw_near)
+		if near <= 0.0:
+			return _err(ERR_INVALID_PARAMS, "near must be > 0")
+
+	var far: float = 4000.0
+	if params.has("far") and params["far"] != null:
+		var raw_far: Variant = params["far"]
+		if not (raw_far is int or raw_far is float) or not is_finite(float(raw_far)):
+			return _err(ERR_INVALID_PARAMS, "far must be a finite number > near")
+		far = float(raw_far)
+	if far <= near:
+		return _err(ERR_INVALID_PARAMS, "far must be > near")
+
+	var hide_ui: bool = bool(params.get("hide_ui", false))
+	var settle_frames: int = maxi(0, int(params.get("settle_frames", 1)))
+
+	var yaw_rad: float = deg_to_rad(yaw_deg)
+	var pitch_rad: float = deg_to_rad(pitch_deg)
+	var offset: Vector3 = Vector3(
+		cos(pitch_rad) * sin(yaw_rad),
+		sin(pitch_rad),
+		cos(pitch_rad) * cos(yaw_rad)
+	) * distance
+	var cam_pos: Vector3 = target_vec + offset
+
+	var up_vec: Vector3 = Vector3.UP
+	if absf(pitch_deg) >= 89.0:
+		up_vec = Vector3(-sin(yaw_rad), 0.0, -cos(yaw_rad)).normalized()
+
+	var prev_cam: Camera3D = root.get_camera_3d()
+	var prev_cam_path: Variant = str(prev_cam.get_path()) if prev_cam != null and is_instance_valid(prev_cam) else null
+
+	var saved_ui_visibility: Array[Dictionary] = []
+	if hide_ui:
+		if current_scene != null and is_instance_valid(current_scene):
+			for child in current_scene.get_children():
+				if child is CanvasLayer:
+					var cl: CanvasLayer = child
+					saved_ui_visibility.append({"node": cl, "visible": cl.visible})
+					cl.visible = false
+				elif child is Control:
+					var ctrl: Control = child
+					saved_ui_visibility.append({"node": ctrl, "visible": ctrl.visible})
+					ctrl.visible = false
+		for child in root.get_children():
+			if child == current_scene:
+				continue
+			if child is CanvasLayer:
+				var cl_root: CanvasLayer = child
+				saved_ui_visibility.append({"node": cl_root, "visible": cl_root.visible})
+				cl_root.visible = false
+
+	var inspect_cam := Camera3D.new()
+	inspect_cam.name = "__mcp_inspect_cam"
+	inspect_cam.fov = fov
+	inspect_cam.near = near
+	inspect_cam.far = far
+	root.add_child(inspect_cam)
+	inspect_cam.global_position = cam_pos
+	inspect_cam.look_at(target_vec, up_vec)
+	inspect_cam.current = true
+
+	for _i in range(settle_frames):
+		await process_frame
+	await RenderingServer.frame_post_draw
+
+	var err_outcome: Dictionary = {}
+	var captured_size: Array[int] = [0, 0]
+	var tex: ViewportTexture = root.get_texture()
+	if tex == null:
+		err_outcome = _err(ERR_CAPTURE_FAILED, "root viewport texture is null")
+	else:
+		var img: Image = tex.get_image()
+		if img == null or img.is_empty():
+			err_outcome = _err(ERR_CAPTURE_FAILED, "failed to read image from root viewport texture")
+		else:
+			var save_err: Error = _save_image_png(img, output_path)
+			if save_err != OK:
+				err_outcome = _err(ERR_SAVE_FAILED, "Failed to save inspect_3d PNG to '%s' (error %d)" % [output_path, save_err])
+			else:
+				captured_size = [img.get_width(), img.get_height()]
+
+	# Unconditional cleanup before returning (even if capture/save fails).
+	if prev_cam != null and is_instance_valid(prev_cam):
+		prev_cam.current = true
+	for entry in saved_ui_visibility:
+		var ui_node: Node = entry["node"]
+		if ui_node != null and is_instance_valid(ui_node):
+			if ui_node is CanvasLayer:
+				(ui_node as CanvasLayer).visible = bool(entry["visible"])
+			elif ui_node is Control:
+				(ui_node as Control).visible = bool(entry["visible"])
+	if is_instance_valid(inspect_cam):
+		if inspect_cam.get_parent() != null:
+			inspect_cam.get_parent().remove_child(inspect_cam)
+		inspect_cam.free()
+	await process_frame
+
+	if not err_outcome.is_empty():
+		return err_outcome
+
+	return _ok({
+		"path": output_path,
+		"image_size": captured_size,
+		"target": _vec3_to_array(target_vec),
+		"camera_position": _vec3_to_array(cam_pos),
+		"distance": distance,
+		"yaw_deg": yaw_deg,
+		"pitch_deg": pitch_deg,
+		"fov": fov,
+		"near": near,
+		"restored_camera_path": prev_cam_path,
 	})
 
 

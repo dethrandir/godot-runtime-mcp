@@ -9,15 +9,17 @@ use base64::Engine;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-const EXPECTED_TOOLS: [&str; 19] = [
+const EXPECTED_TOOLS: [&str; 21] = [
     "godot_launch",
     "godot_list_sessions",
     "godot_reload",
     "godot_resize",
     "godot_stop",
     "godot_get_ui_tree",
+    "godot_get_scene_tree",
     "godot_audit_layout",
     "godot_screenshot",
+    "godot_inspect_3d",
     "godot_get_logs",
     "godot_get_metrics",
     "godot_click",
@@ -182,7 +184,7 @@ fn assert_pid_dead(pid: u32) {
 }
 
 #[test]
-fn test_mcp_initialize_and_list_all_19_tools() {
+fn test_mcp_initialize_and_list_all_21_tools() {
     let mut client = McpTestClient::spawn();
 
     client.send_json(&json!({
@@ -1130,6 +1132,225 @@ async fn test_mcp_get_metrics_samples_live_frames() {
             assert!(
                 !text.contains("mcp_bridge.gd") && !text.contains("main.gd"),
                 "unexpected Godot warning/error from bridge or fixture script: {text}"
+            );
+        }
+    }
+
+    let stop_out =
+        godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_stop", json!({ "all": true })).await;
+    assert!(!stop_out.is_error, "godot_stop failed: {stop_out:?}");
+    assert!(manager.list_sessions().await.is_empty());
+}
+
+fn find_scene_node_by_name<'a>(node: &'a Value, target_name: &str) -> Option<&'a Value> {
+    if node.get("name").and_then(Value::as_str) == Some(target_name) {
+        return Some(node);
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            if let Some(found) = find_scene_node_by_name(child, target_name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn collect_scene_nodes_matching<'a>(
+    node: &'a Value,
+    pred: &impl Fn(&Value) -> bool,
+    out: &mut Vec<&'a Value>,
+) {
+    if pred(node) {
+        out.push(node);
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_scene_nodes_matching(child, pred, out);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_mcp_scene_tree_and_inspect_3d_restores_camera_and_ui() {
+    if !has_godot_available() {
+        eprintln!("skipping live 3D inspect test: no Godot 4 executable found");
+        return;
+    }
+    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
+        eprintln!("skipping live 3D inspect test: neither weston nor Xvfb found in PATH");
+        return;
+    }
+
+    let manager = godot_runtime_mcp::session::SessionManager::new(None);
+    let launch_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_launch",
+        json!({
+            "project_path": fixture_project_path(),
+            "scene": "res://scenes/scene_3d.tscn",
+            "auto_import": true,
+            "resolution": "1280x720",
+            "launch_timeout_ms": 30000
+        }),
+    )
+    .await;
+    assert!(!launch_out.is_error, "launch failed: {launch_out:?}");
+
+    // 2. godot_get_scene_tree filtering for MeshInstance3D finds HeroBox with world AABB [1.0, 1.0, 1.0].
+    let tree_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_scene_tree",
+        json!({ "node_type": "MeshInstance3D" }),
+    )
+    .await;
+    assert!(
+        !tree_out.is_error,
+        "godot_get_scene_tree failed: {tree_out:?}"
+    );
+    let tree_val = parse_tool_json(&tree_out);
+    assert_eq!(tree_val["evidence_class"], "observed");
+    let hero_box = find_scene_node_by_name(&tree_val["tree"], "HeroBox")
+        .expect("HeroBox must be present in filtered scene tree");
+    let size = hero_box["aabb"]["size"]
+        .as_array()
+        .expect("HeroBox aabb.size must be an array");
+    assert_eq!(size.len(), 3);
+    for (idx, expected) in [1.0_f64, 1.0_f64, 1.0_f64].into_iter().enumerate() {
+        let actual = size[idx].as_f64().expect("aabb.size element must be f64");
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "HeroBox aabb.size[{idx}] expected {expected}, got {actual}"
+        );
+    }
+
+    // 3. godot_inspect_3d with steep pitch, small near plane, hide_ui, and inline_image.
+    let inspect_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_inspect_3d",
+        json!({
+            "node_path": "/root/Scene3D/HeroBox",
+            "pitch_deg": 89.5,
+            "near": 0.005,
+            "hide_ui": true,
+            "inline_image": true
+        }),
+    )
+    .await;
+    assert!(
+        !inspect_out.is_error,
+        "godot_inspect_3d failed: {inspect_out:?}"
+    );
+    assert_eq!(
+        inspect_out.content.len(),
+        2,
+        "expected text + image content blocks"
+    );
+    let inspect_val = parse_tool_json(&inspect_out);
+    assert_eq!(inspect_val["evidence_class"], "inspection_camera");
+    assert_eq!(inspect_val["session_mutated"], false);
+    assert_eq!(
+        inspect_val["restored_camera_path"],
+        "/root/Scene3D/MainCamera"
+    );
+    assert_eq!(inspect_val["image_size"], json!([1280, 720]));
+    let shot_path = inspect_val["path"].as_str().expect("path string");
+    assert!(
+        PathBuf::from(shot_path).is_file(),
+        "inspect_3d PNG file missing at {shot_path}"
+    );
+
+    assert_eq!(inspect_out.content[1]["type"], "image");
+    assert_eq!(inspect_out.content[1]["mimeType"], "image/png");
+    let b64 = inspect_out.content[1]["data"]
+        .as_str()
+        .expect("image base64 data");
+    let png_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .expect("valid base64 image");
+    assert!(
+        png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "decoded bytes must be a valid PNG"
+    );
+    let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+    let mut reader = decoder.read_info().expect("valid PNG header");
+    let mut raw = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut raw).expect("valid PNG frame");
+    assert_eq!((info.width, info.height), (1280, 720));
+
+    // 4. Verify MainCamera is still current, HudLayer is still visible, and no temp camera remains.
+    let cam_prop_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_property",
+        json!({
+            "node_path": "/root/Scene3D/MainCamera",
+            "property": "current"
+        }),
+    )
+    .await;
+    assert!(
+        !cam_prop_out.is_error,
+        "godot_get_property MainCamera.current failed: {cam_prop_out:?}"
+    );
+    assert_eq!(parse_tool_json(&cam_prop_out)["value"], true);
+
+    let hud_prop_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_property",
+        json!({
+            "node_path": "/root/Scene3D/HudLayer",
+            "property": "visible"
+        }),
+    )
+    .await;
+    assert!(
+        !hud_prop_out.is_error,
+        "godot_get_property HudLayer.visible failed: {hud_prop_out:?}"
+    );
+    assert_eq!(parse_tool_json(&hud_prop_out)["value"], true);
+
+    let cam_tree_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_scene_tree",
+        json!({ "node_type": "Camera3D" }),
+    )
+    .await;
+    assert!(
+        !cam_tree_out.is_error,
+        "godot_get_scene_tree Camera3D failed: {cam_tree_out:?}"
+    );
+    let cam_tree_val = parse_tool_json(&cam_tree_out);
+    let mut temp_cams = Vec::new();
+    collect_scene_nodes_matching(
+        &cam_tree_val["tree"],
+        &|n| {
+            n.get("name")
+                .and_then(Value::as_str)
+                .map(|s| s.starts_with("__mcp_inspect"))
+                .unwrap_or(false)
+        },
+        &mut temp_cams,
+    );
+    assert!(
+        temp_cams.is_empty(),
+        "temporary inspection cameras must be cleaned up, found: {temp_cams:?}"
+    );
+
+    // Verify no bridge or fixture warnings/errors were logged.
+    let logs_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_logs",
+        json!({ "level": "warnings" }),
+    )
+    .await;
+    assert!(!logs_out.is_error, "godot_get_logs failed: {logs_out:?}");
+    let logs_val = parse_tool_json(&logs_out);
+    if let Some(entries) = logs_val["entries"].as_array() {
+        for entry in entries {
+            let text = entry["text"].as_str().unwrap_or("");
+            assert!(
+                !text.contains("mcp_bridge.gd"),
+                "unexpected Godot warning/error from bridge: {text}"
             );
         }
     }

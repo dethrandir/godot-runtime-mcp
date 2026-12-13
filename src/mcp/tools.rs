@@ -31,6 +31,12 @@ const MAX_RESIZE_HEIGHT: u32 = 4320;
 const DEFAULT_RESIZE_SETTLE_FRAMES: u32 = 2;
 const DEFAULT_METRICS_FRAMES: i64 = 30;
 const MAX_METRICS_FRAMES: i64 = 300;
+const DEFAULT_SCENE_MAX_NODES: i64 = 250;
+const DEFAULT_INSPECT_YAW_DEG: f64 = 35.0;
+const DEFAULT_INSPECT_PITCH_DEG: f64 = 25.0;
+const DEFAULT_INSPECT_FOV: f64 = 50.0;
+const DEFAULT_INSPECT_NEAR: f64 = 0.05;
+const DEFAULT_INSPECT_FAR: f64 = 4000.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallOutput {
@@ -279,6 +285,38 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "godot_get_scene_tree",
+            "description": "Inspect the runtime Godot scene tree (including 3D Node3D transforms, VisualInstance3D world AABBs, and Camera3D metadata).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "root_path": {
+                        "type": "string",
+                        "description": "Root node path to walk (default \"/root\")."
+                    },
+                    "node_type": {
+                        "type": "string",
+                        "description": "Optional Godot class filter (matches node.is_class(node_type), flattening matching descendants)."
+                    },
+                    "name_filter": {
+                        "type": "string",
+                        "description": "Case-insensitive substring filter on node name (flattens matching descendants)."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum tree traversal depth (default 12)."
+                    },
+                    "max_nodes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum number of nodes to return (default 250; sets truncated: true when exceeded)."
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "godot_audit_layout",
             "description": "Run deterministic layout checks (out_of_viewport, sibling_overlap, zero_size_visible, text_overflow) on visible Controls.",
             "inputSchema": {
@@ -327,6 +365,75 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "integer",
                         "minimum": 0,
                         "description": "Number of process frames to wait before capture (default 1)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "godot_inspect_3d",
+            "description": "Capture a read-only 3D inspection view from a temporary orbit Camera3D and unconditionally restore the original camera and UI visibility.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "node_path": {
+                        "type": "string",
+                        "description": "Target Node3D path (or %UniqueName) to frame from its world-space AABB."
+                    },
+                    "target": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "Explicit [x, y, z] world-space target point."
+                    },
+                    "distance": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Orbit distance from target (> 0; defaults to auto-fit from AABB or 3.0)."
+                    },
+                    "yaw_deg": {
+                        "type": "number",
+                        "description": "Horizontal orbit angle in degrees (default 35.0)."
+                    },
+                    "pitch_deg": {
+                        "type": "number",
+                        "minimum": -89.9,
+                        "maximum": 89.9,
+                        "description": "Vertical elevation angle in degrees (-89.9..=89.9, default 25.0)."
+                    },
+                    "fov": {
+                        "type": "number",
+                        "exclusiveMinimum": 1,
+                        "exclusiveMaximum": 179,
+                        "description": "Camera vertical field of view in degrees (1.0 < fov < 179.0, default 50.0)."
+                    },
+                    "near": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Near clip plane distance (> 0, default 0.05)."
+                    },
+                    "far": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Far clip plane distance (> near, default 4000.0)."
+                    },
+                    "hide_ui": {
+                        "type": "boolean",
+                        "description": "Temporarily hide CanvasLayer/Control UI while capturing and restore afterwards (default false)."
+                    },
+                    "settle_frames": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of process frames to wait before capture (default 1)."
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Optional output PNG path; defaults to a unique file inside the session artifacts_dir."
+                    },
+                    "inline_image": {
+                        "type": "boolean",
+                        "description": "Attach PNG as an MCP image content block (default true)."
                     }
                 }
             }
@@ -701,8 +808,10 @@ pub(crate) async fn dispatch_tool_with_config(
         "godot_resize" => handle_resize(manager, map).await,
         "godot_stop" => handle_stop(manager, map).await,
         "godot_get_ui_tree" => handle_get_ui_tree(manager, map).await,
+        "godot_get_scene_tree" => handle_get_scene_tree(manager, map).await,
         "godot_audit_layout" => handle_audit_layout(manager, map).await,
         "godot_screenshot" => handle_screenshot(manager, map).await,
+        "godot_inspect_3d" => handle_inspect_3d(manager, map).await,
         "godot_get_logs" => handle_get_logs(manager, map).await,
         "godot_get_metrics" => handle_get_metrics(manager, map).await,
         "godot_click" => handle_click(manager, map).await,
@@ -1024,6 +1133,64 @@ async fn handle_get_ui_tree(manager: &SessionManager, map: Map<String, Value>) -
     call_bridge_json(manager, session_id.as_deref(), "get_ui_tree", params, false).await
 }
 
+async fn handle_get_scene_tree(
+    manager: &SessionManager,
+    map: Map<String, Value>,
+) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let root_path = match optional_non_empty_str(&map, "root_path") {
+        Ok(v) => v.unwrap_or_else(|| "/root".to_string()),
+        Err(out) => return out,
+    };
+    let node_type = match optional_non_empty_str(&map, "node_type") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let name_filter = match optional_non_empty_str(&map, "name_filter") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let max_depth = match optional_i64(&map, "max_depth") {
+        Ok(Some(d)) if d < 1 => {
+            return ToolCallOutput::invalid_params("max_depth must be >= 1");
+        }
+        Ok(Some(d)) => d,
+        Ok(None) => DEFAULT_MAX_DEPTH,
+        Err(out) => return out,
+    };
+    let max_nodes = match optional_i64(&map, "max_nodes") {
+        Ok(Some(n)) if n < 1 => {
+            return ToolCallOutput::invalid_params("max_nodes must be >= 1");
+        }
+        Ok(Some(n)) => n,
+        Ok(None) => DEFAULT_SCENE_MAX_NODES,
+        Err(out) => return out,
+    };
+
+    let mut params = json!({
+        "root_path": root_path,
+        "max_depth": max_depth,
+        "max_nodes": max_nodes,
+    });
+    if let Some(nt) = node_type {
+        params["node_type"] = json!(nt);
+    }
+    if let Some(nf) = name_filter {
+        params["name_filter"] = json!(nf);
+    }
+    call_bridge_json(
+        manager,
+        session_id.as_deref(),
+        "get_scene_tree",
+        params,
+        false,
+    )
+    .await
+}
+
 async fn handle_audit_layout(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
     let session_id = match optional_non_empty_str(&map, "session_id") {
         Ok(v) => v,
@@ -1065,6 +1232,65 @@ async fn handle_audit_layout(manager: &SessionManager, map: Map<String, Value>) 
     .await
 }
 
+async fn resolve_png_output_path(
+    manager: &SessionManager,
+    session_id: Option<&str>,
+    requested_output: Option<String>,
+    prefix: &str,
+) -> std::result::Result<PathBuf, ToolCallOutput> {
+    match requested_output {
+        Some(raw) => {
+            let p = PathBuf::from(raw);
+            if p.is_absolute() {
+                Ok(p)
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(p))
+                    .map_err(|e| ToolCallOutput::from_mcp_error(&McpError::Io(e)))
+            }
+        }
+        None => {
+            let artifacts_dir = manager
+                .session_artifacts_dir(session_id)
+                .await
+                .map_err(|err| ToolCallOutput::from_mcp_error(&err))?;
+            let seq = SHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+            Ok(artifacts_dir.join(format!("{prefix}-{seq}.png")))
+        }
+    }
+}
+
+async fn finish_image_tool_output(
+    mut result: Value,
+    session_mutated: bool,
+    default_evidence_class: &str,
+    fallback_output_path: PathBuf,
+    inline_image: bool,
+) -> ToolCallOutput {
+    if let Some(obj) = result.as_object_mut() {
+        obj.insert("session_mutated".to_string(), json!(session_mutated));
+        obj.entry("evidence_class".to_string())
+            .or_insert_with(|| json!(default_evidence_class));
+    }
+
+    if !inline_image {
+        return ToolCallOutput::ok_json(result);
+    }
+
+    let saved_path = result
+        .get("path")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or(fallback_output_path);
+
+    let png_bytes = match tokio::fs::read(&saved_path).await {
+        Ok(bytes) => bytes,
+        Err(err) => return ToolCallOutput::from_mcp_error(&McpError::Io(err)),
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+    ToolCallOutput::ok_with_image(result, encoded, "image/png")
+}
+
 async fn handle_screenshot(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
     let session_id = match optional_non_empty_str(&map, "session_id") {
         Ok(v) => v,
@@ -1096,27 +1322,13 @@ async fn handle_screenshot(manager: &SessionManager, map: Map<String, Value>) ->
         Err(out) => return out,
     };
 
-    let output_path = match requested_output {
-        Some(raw) => {
-            let p = PathBuf::from(raw);
-            if p.is_absolute() {
-                p
-            } else {
-                match std::env::current_dir() {
-                    Ok(cwd) => cwd.join(p),
-                    Err(e) => return ToolCallOutput::from_mcp_error(&McpError::Io(e)),
-                }
-            }
-        }
-        None => {
-            let artifacts_dir = match manager.session_artifacts_dir(session_id.as_deref()).await {
-                Ok(dir) => dir,
-                Err(err) => return ToolCallOutput::from_mcp_error(&err),
-            };
-            let seq = SHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
-            artifacts_dir.join(format!("shot-{seq}.png"))
-        }
-    };
+    let output_path =
+        match resolve_png_output_path(manager, session_id.as_deref(), requested_output, "shot")
+            .await
+        {
+            Ok(p) => p,
+            Err(out) => return out,
+        };
 
     let mut params = json!({
         "output_path": output_path.to_string_lossy(),
@@ -1127,7 +1339,7 @@ async fn handle_screenshot(manager: &SessionManager, map: Map<String, Value>) ->
         params["node_path"] = json!(np);
     }
 
-    let (mut result, session_mutated) = match manager
+    let (result, session_mutated) = match manager
         .call_bridge(session_id.as_deref(), "screenshot", params, false)
         .await
     {
@@ -1135,28 +1347,146 @@ async fn handle_screenshot(manager: &SessionManager, map: Map<String, Value>) ->
         Err(err) => return ToolCallOutput::from_mcp_error(&err),
     };
 
-    if let Some(obj) = result.as_object_mut() {
-        obj.insert("session_mutated".to_string(), json!(session_mutated));
-        obj.entry("evidence_class".to_string())
-            .or_insert_with(|| json!("observed"));
-    }
+    finish_image_tool_output(
+        result,
+        session_mutated,
+        "observed",
+        output_path,
+        inline_image,
+    )
+    .await
+}
 
-    if !inline_image {
-        return ToolCallOutput::ok_json(result);
-    }
-
-    let saved_path = result
-        .get("path")
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
-        .unwrap_or(output_path);
-
-    let png_bytes = match tokio::fs::read(&saved_path).await {
-        Ok(bytes) => bytes,
-        Err(err) => return ToolCallOutput::from_mcp_error(&McpError::Io(err)),
+async fn handle_inspect_3d(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
     };
-    let encoded = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
-    ToolCallOutput::ok_with_image(result, encoded, "image/png")
+    let node_path = match optional_non_empty_str(&map, "node_path") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let target = match optional_vec3(&map, "target") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    if node_path.is_none() && target.is_none() {
+        return ToolCallOutput::invalid_params("either node_path or target is required");
+    }
+
+    let distance = match optional_finite_f64(&map, "distance") {
+        Ok(Some(d)) if d <= 0.0 => {
+            return ToolCallOutput::invalid_params("distance must be > 0.0");
+        }
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let yaw_deg = match optional_finite_f64(&map, "yaw_deg") {
+        Ok(v) => v.unwrap_or(DEFAULT_INSPECT_YAW_DEG),
+        Err(out) => return out,
+    };
+    let pitch_deg = match optional_finite_f64(&map, "pitch_deg") {
+        Ok(Some(p)) if !(-89.9..=89.9).contains(&p) => {
+            return ToolCallOutput::invalid_params("pitch_deg must be between -89.9 and 89.9");
+        }
+        Ok(Some(p)) => p,
+        Ok(None) => DEFAULT_INSPECT_PITCH_DEG,
+        Err(out) => return out,
+    };
+    let fov = match optional_finite_f64(&map, "fov") {
+        Ok(Some(f)) if f <= 1.0 || f >= 179.0 => {
+            return ToolCallOutput::invalid_params("fov must be strictly between 1.0 and 179.0");
+        }
+        Ok(Some(f)) => f,
+        Ok(None) => DEFAULT_INSPECT_FOV,
+        Err(out) => return out,
+    };
+    let near = match optional_finite_f64(&map, "near") {
+        Ok(Some(n)) if n <= 0.0 => {
+            return ToolCallOutput::invalid_params("near must be > 0.0");
+        }
+        Ok(Some(n)) => n,
+        Ok(None) => DEFAULT_INSPECT_NEAR,
+        Err(out) => return out,
+    };
+    let far = match optional_finite_f64(&map, "far") {
+        Ok(Some(f)) if f <= near => {
+            return ToolCallOutput::invalid_params("far must be > near");
+        }
+        Ok(Some(f)) => f,
+        Ok(None) => {
+            if DEFAULT_INSPECT_FAR <= near {
+                return ToolCallOutput::invalid_params("far must be > near");
+            }
+            DEFAULT_INSPECT_FAR
+        }
+        Err(out) => return out,
+    };
+    let hide_ui = match optional_bool(&map, "hide_ui", false) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let settle_frames = match optional_i64(&map, "settle_frames") {
+        Ok(Some(v)) if v < 0 => {
+            return ToolCallOutput::invalid_params("settle_frames must be >= 0");
+        }
+        Ok(Some(v)) => v,
+        Ok(None) => DEFAULT_SETTLE_FRAMES,
+        Err(out) => return out,
+    };
+    let inline_image = match optional_bool(&map, "inline_image", true) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let requested_output = match optional_non_empty_str(&map, "output_path") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+
+    let output_path =
+        match resolve_png_output_path(manager, session_id.as_deref(), requested_output, "inspect")
+            .await
+        {
+            Ok(p) => p,
+            Err(out) => return out,
+        };
+
+    let mut params = json!({
+        "output_path": output_path.to_string_lossy(),
+        "yaw_deg": yaw_deg,
+        "pitch_deg": pitch_deg,
+        "fov": fov,
+        "near": near,
+        "far": far,
+        "hide_ui": hide_ui,
+        "settle_frames": settle_frames,
+    });
+    if let Some(np) = node_path {
+        params["node_path"] = json!(np);
+    }
+    if let Some(t) = target {
+        params["target"] = json!(t);
+    }
+    if let Some(d) = distance {
+        params["distance"] = json!(d);
+    }
+
+    let (result, session_mutated) = match manager
+        .call_bridge(session_id.as_deref(), "inspect_3d", params, false)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return ToolCallOutput::from_mcp_error(&err),
+    };
+
+    finish_image_tool_output(
+        result,
+        session_mutated,
+        "inspection_camera",
+        output_path,
+        inline_image,
+    )
+    .await
 }
 
 async fn handle_get_logs(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
@@ -1727,6 +2057,55 @@ fn validate_optional_number(
     }
 }
 
+fn optional_finite_f64(
+    map: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<f64>, ToolCallOutput> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(v) if v.is_finite() => Ok(Some(v)),
+            _ => Err(ToolCallOutput::invalid_params(format!(
+                "{key} must be a finite number"
+            ))),
+        },
+        Some(_) => Err(ToolCallOutput::invalid_params(format!(
+            "{key} must be a number"
+        ))),
+    }
+}
+
+fn optional_vec3(
+    map: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<[f64; 3]>, ToolCallOutput> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => {
+            if arr.len() != 3 {
+                return Err(ToolCallOutput::invalid_params(format!(
+                    "{key} must be a 3-element array [x, y, z]"
+                )));
+            }
+            let mut out = [0.0_f64; 3];
+            for (idx, item) in arr.iter().enumerate() {
+                match item.as_f64() {
+                    Some(v) if v.is_finite() => out[idx] = v,
+                    _ => {
+                        return Err(ToolCallOutput::invalid_params(format!(
+                            "{key}[{idx}] must be a finite number"
+                        )));
+                    }
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(ToolCallOutput::invalid_params(format!(
+            "{key} must be a 3-element array [x, y, z]"
+        ))),
+    }
+}
+
 fn optional_string_array(
     map: &Map<String, Value>,
     key: &str,
@@ -1772,9 +2151,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn test_tool_definitions_contain_all_19_tools_with_schemas() {
+    fn test_tool_definitions_contain_all_21_tools_with_schemas() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 19);
+        assert_eq!(defs.len(), 21);
 
         let expected: BTreeSet<&str> = [
             "godot_launch",
@@ -1783,8 +2162,10 @@ mod tests {
             "godot_resize",
             "godot_stop",
             "godot_get_ui_tree",
+            "godot_get_scene_tree",
             "godot_audit_layout",
             "godot_screenshot",
+            "godot_inspect_3d",
             "godot_get_logs",
             "godot_get_metrics",
             "godot_click",
@@ -1934,6 +2315,42 @@ mod tests {
             assert_eq!(
                 err["error"], "invalid_params",
                 "expected invalid_params error code for {bad_metrics}, got {err}"
+            );
+        }
+
+        for bad_scene_tree in [json!({ "max_depth": 0 }), json!({ "max_nodes": 0 })] {
+            let out = dispatch_tool(&manager, "godot_get_scene_tree", bad_scene_tree.clone()).await;
+            assert!(out.is_error, "expected invalid_params for {bad_scene_tree}");
+            let err: Value =
+                serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                err["error"], "invalid_params",
+                "expected invalid_params error code for {bad_scene_tree}, got {err}"
+            );
+        }
+
+        for bad_inspect in [
+            json!({}),
+            json!({ "target": [1.0, 2.0] }),
+            json!({ "target": [1.0, "bad", 3.0] }),
+            json!({ "target": [0.0, 0.0, 0.0], "distance": 0.0 }),
+            json!({ "target": [0.0, 0.0, 0.0], "distance": -1.5 }),
+            json!({ "target": [0.0, 0.0, 0.0], "fov": 1.0 }),
+            json!({ "target": [0.0, 0.0, 0.0], "fov": 179.0 }),
+            json!({ "target": [0.0, 0.0, 0.0], "near": 0.0 }),
+            json!({ "target": [0.0, 0.0, 0.0], "near": -0.1 }),
+            json!({ "target": [0.0, 0.0, 0.0], "near": 5.0, "far": 5.0 }),
+            json!({ "target": [0.0, 0.0, 0.0], "near": 5.0, "far": 2.0 }),
+            json!({ "target": [0.0, 0.0, 0.0], "pitch_deg": 90.0 }),
+            json!({ "target": [0.0, 0.0, 0.0], "pitch_deg": -90.0 }),
+        ] {
+            let out = dispatch_tool(&manager, "godot_inspect_3d", bad_inspect.clone()).await;
+            assert!(out.is_error, "expected invalid_params for {bad_inspect}");
+            let err: Value =
+                serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                err["error"], "invalid_params",
+                "expected invalid_params error code for {bad_inspect}, got {err}"
             );
         }
     }
