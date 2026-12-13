@@ -29,6 +29,8 @@ const MIN_RESIZE_DIM: u32 = 64;
 const MAX_RESIZE_WIDTH: u32 = 7680;
 const MAX_RESIZE_HEIGHT: u32 = 4320;
 const DEFAULT_RESIZE_SETTLE_FRAMES: u32 = 2;
+const DEFAULT_METRICS_FRAMES: i64 = 30;
+const MAX_METRICS_FRAMES: i64 = 300;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallOutput {
@@ -350,6 +352,25 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "integer",
                         "minimum": 0,
                         "description": "Maximum number of log entries to return (default 200)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "godot_get_metrics",
+            "description": "Sample live frame-time, FPS, and rendering/memory performance telemetry over N frames.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID (optional when only one session is active)."
+                    },
+                    "frames": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 300,
+                        "description": "Number of process frames to sample (1..=300, default 30)."
                     }
                 }
             }
@@ -683,6 +704,7 @@ pub(crate) async fn dispatch_tool_with_config(
         "godot_audit_layout" => handle_audit_layout(manager, map).await,
         "godot_screenshot" => handle_screenshot(manager, map).await,
         "godot_get_logs" => handle_get_logs(manager, map).await,
+        "godot_get_metrics" => handle_get_metrics(manager, map).await,
         "godot_click" => handle_click(manager, map).await,
         "godot_hover" => handle_hover(manager, map).await,
         "godot_type" => handle_type(manager, map).await,
@@ -1529,6 +1551,42 @@ async fn handle_call(manager: &SessionManager, map: Map<String, Value>) -> ToolC
     }
 }
 
+async fn handle_get_metrics(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let frames = match optional_i64(&map, "frames") {
+        Ok(Some(f)) if !(1..=MAX_METRICS_FRAMES).contains(&f) => {
+            return ToolCallOutput::invalid_params(format!(
+                "frames must be between 1 and {MAX_METRICS_FRAMES}"
+            ));
+        }
+        Ok(Some(f)) => f,
+        Ok(None) => DEFAULT_METRICS_FRAMES,
+        Err(out) => return out,
+    };
+
+    let rpc_timeout = Duration::from_millis(((frames as u64) * 100 + 5_000).max(10_000));
+    let params = json!({
+        "frames": frames,
+    });
+
+    match manager
+        .call_bridge_with_timeout(
+            session_id.as_deref(),
+            "get_metrics",
+            params,
+            false,
+            Some(rpc_timeout),
+        )
+        .await
+    {
+        Ok((result, _)) => ToolCallOutput::ok_json(result),
+        Err(err) => ToolCallOutput::from_mcp_error(&err),
+    }
+}
+
 async fn call_bridge_json(
     manager: &SessionManager,
     session_id: Option<&str>,
@@ -1714,9 +1772,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn test_tool_definitions_contain_all_18_tools_with_schemas() {
+    fn test_tool_definitions_contain_all_19_tools_with_schemas() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 18);
+        assert_eq!(defs.len(), 19);
 
         let expected: BTreeSet<&str> = [
             "godot_launch",
@@ -1728,6 +1786,7 @@ mod tests {
             "godot_audit_layout",
             "godot_screenshot",
             "godot_get_logs",
+            "godot_get_metrics",
             "godot_click",
             "godot_hover",
             "godot_type",
@@ -1858,6 +1917,23 @@ mod tests {
             assert_eq!(
                 err["error"], "invalid_params",
                 "expected invalid_params error code for {bad_resize}, got {err}"
+            );
+        }
+
+        for bad_metrics in [
+            json!({ "frames": 0 }),
+            json!({ "frames": 301 }),
+            json!({ "frames": -5 }),
+            json!({ "frames": 10.5 }),
+            json!({ "frames": "ten" }),
+        ] {
+            let out = dispatch_tool(&manager, "godot_get_metrics", bad_metrics.clone()).await;
+            assert!(out.is_error, "expected invalid_params for {bad_metrics}");
+            let err: Value =
+                serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                err["error"], "invalid_params",
+                "expected invalid_params error code for {bad_metrics}, got {err}"
             );
         }
     }

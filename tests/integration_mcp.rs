@@ -9,7 +9,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-const EXPECTED_TOOLS: [&str; 18] = [
+const EXPECTED_TOOLS: [&str; 19] = [
     "godot_launch",
     "godot_list_sessions",
     "godot_reload",
@@ -19,6 +19,7 @@ const EXPECTED_TOOLS: [&str; 18] = [
     "godot_audit_layout",
     "godot_screenshot",
     "godot_get_logs",
+    "godot_get_metrics",
     "godot_click",
     "godot_hover",
     "godot_type",
@@ -181,7 +182,7 @@ fn assert_pid_dead(pid: u32) {
 }
 
 #[test]
-fn test_mcp_initialize_and_list_all_18_tools() {
+fn test_mcp_initialize_and_list_all_19_tools() {
     let mut client = McpTestClient::spawn();
 
     client.send_json(&json!({
@@ -1005,6 +1006,134 @@ async fn test_mcp_resize_updates_session_and_screenshot_dimensions() {
     }
 
     // 6. Stop session cleanly.
+    let stop_out =
+        godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_stop", json!({ "all": true })).await;
+    assert!(!stop_out.is_error, "godot_stop failed: {stop_out:?}");
+    assert!(manager.list_sessions().await.is_empty());
+}
+
+#[tokio::test]
+async fn test_mcp_get_metrics_samples_live_frames() {
+    if !has_godot_available() {
+        eprintln!("skipping live metrics test: no Godot 4 executable found");
+        return;
+    }
+    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
+        eprintln!("skipping live metrics test: neither weston nor Xvfb found in PATH");
+        return;
+    }
+
+    let manager = godot_runtime_mcp::session::SessionManager::new(None);
+    let launch_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_launch",
+        json!({
+            "project_path": fixture_project_path(),
+            "auto_import": true,
+            "resolution": "1280x720",
+            "launch_timeout_ms": 30000
+        }),
+    )
+    .await;
+    assert!(!launch_out.is_error, "launch failed: {launch_out:?}");
+
+    let metrics_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_metrics",
+        json!({ "frames": 10 }),
+    )
+    .await;
+    assert!(
+        !metrics_out.is_error,
+        "godot_get_metrics failed: {metrics_out:?}"
+    );
+    let metrics = parse_tool_json(&metrics_out);
+    assert_eq!(metrics["frames_sampled"], 10);
+    assert!(
+        metrics["elapsed_ms"].as_f64().unwrap_or(0.0) > 0.0,
+        "elapsed_ms should be > 0: {metrics}"
+    );
+    let avg_ft = metrics["frame_time_ms"]["avg"].as_f64().unwrap_or(0.0);
+    let p50_ft = metrics["frame_time_ms"]["p50"].as_f64().unwrap_or(0.0);
+    let p95_ft = metrics["frame_time_ms"]["p95"].as_f64().unwrap_or(0.0);
+    let max_ft = metrics["frame_time_ms"]["max"].as_f64().unwrap_or(0.0);
+    assert!(avg_ft > 0.0, "frame_time_ms.avg should be > 0: {metrics}");
+    assert!(
+        p95_ft >= p50_ft,
+        "frame_time_ms.p95 ({p95_ft}) should be >= p50 ({p50_ft}): {metrics}"
+    );
+    assert!(
+        max_ft >= p95_ft,
+        "frame_time_ms.max ({max_ft}) should be >= p95 ({p95_ft}): {metrics}"
+    );
+    let avg_fps = metrics["fps"]["avg"].as_f64().unwrap_or(0.0);
+    let min_fps = metrics["fps"]["min"].as_f64().unwrap_or(0.0);
+    let max_fps = metrics["fps"]["max"].as_f64().unwrap_or(0.0);
+    assert!(avg_fps > 0.0, "fps.avg should be > 0: {metrics}");
+    assert!(
+        max_fps >= avg_fps && avg_fps >= min_fps && min_fps > 0.0,
+        "fps stats should satisfy max >= avg >= min > 0: {metrics}"
+    );
+    assert!(
+        metrics["process_ms_avg"].as_f64().unwrap_or(-1.0) >= 0.0,
+        "process_ms_avg should be >= 0: {metrics}"
+    );
+    assert!(
+        metrics["physics_ms_avg"].as_f64().unwrap_or(-1.0) >= 0.0,
+        "physics_ms_avg should be >= 0: {metrics}"
+    );
+    assert!(
+        metrics["draw_calls_avg"].as_f64().unwrap_or(-1.0) >= 0.0,
+        "draw_calls_avg should be >= 0: {metrics}"
+    );
+    assert!(
+        metrics["primitives_avg"].as_f64().unwrap_or(-1.0) >= 0.0,
+        "primitives_avg should be >= 0: {metrics}"
+    );
+    assert!(
+        metrics["objects_avg"].as_f64().unwrap_or(-1.0) >= 0.0,
+        "objects_avg should be >= 0: {metrics}"
+    );
+    assert!(
+        metrics["video_mem_bytes"].as_u64().is_some(),
+        "video_mem_bytes should be an unsigned integer: {metrics}"
+    );
+    assert!(
+        metrics["static_mem_bytes"].as_u64().unwrap_or(0) > 0,
+        "static_mem_bytes should be > 0: {metrics}"
+    );
+    assert_eq!(metrics["evidence_class"], "observed");
+
+    let list_out =
+        godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_list_sessions", json!({})).await;
+    assert!(
+        !list_out.is_error,
+        "godot_list_sessions failed: {list_out:?}"
+    );
+    let list_val = parse_tool_json(&list_out);
+    let sessions = list_val["sessions"].as_array().expect("sessions array");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["session_mutated"], false);
+
+    // Verify no bridge or fixture script warnings/errors were logged.
+    let logs_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_logs",
+        json!({ "level": "warnings" }),
+    )
+    .await;
+    assert!(!logs_out.is_error, "godot_get_logs failed: {logs_out:?}");
+    let logs_val = parse_tool_json(&logs_out);
+    if let Some(entries) = logs_val["entries"].as_array() {
+        for entry in entries {
+            let text = entry["text"].as_str().unwrap_or("");
+            assert!(
+                !text.contains("mcp_bridge.gd") && !text.contains("main.gd"),
+                "unexpected Godot warning/error from bridge or fixture script: {text}"
+            );
+        }
+    }
+
     let stop_out =
         godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_stop", json!({ "all": true })).await;
     assert!(!stop_out.is_error, "godot_stop failed: {stop_out:?}");

@@ -232,6 +232,8 @@ func _dispatch(req: Dictionary) -> void:
 			outcome = await _handle_reload_scene(params)
 		"resize":
 			outcome = await _handle_resize(params)
+		"get_metrics":
+			outcome = await _handle_get_metrics(params)
 		"quit":
 			_send_result(req_id, {"ok": true})
 			_busy = false
@@ -2092,6 +2094,104 @@ func _handle_resize(params: Dictionary) -> Dictionary:
 		"requested_size": [w, h],
 		"window_size": _get_window_size(),
 		"viewport_size": _get_viewport_size(),
+	})
+
+
+func _handle_get_metrics(params: Dictionary) -> Dictionary:
+	var raw_frames: Variant = params.get("frames", 30)
+	if raw_frames == null:
+		raw_frames = 30
+	if not (raw_frames is int or raw_frames is float):
+		return _err(ERR_INVALID_PARAMS, "frames must be an integer in 1..=300")
+
+	var frames_num: float = float(raw_frames)
+	if not is_finite(frames_num) or frames_num != floor(frames_num):
+		return _err(ERR_INVALID_PARAMS, "frames must be an integer in 1..=300")
+
+	var frames: int = int(frames_num)
+	if frames < 1 or frames > 300:
+		return _err(ERR_INVALID_PARAMS, "frames must be in 1..=300")
+
+	await process_frame
+	var start_us: int = Time.get_ticks_usec()
+	var prev_us: int = start_us
+
+	var frame_times: Array[float] = []
+	var fps_samples: Array[float] = []
+	var process_sum: float = 0.0
+	var physics_sum: float = 0.0
+	var draw_calls_sum: float = 0.0
+	var primitives_sum: float = 0.0
+	var objects_sum: float = 0.0
+	var video_mem_bytes: int = 0
+	var static_mem_bytes: int = 0
+
+	for _i in range(frames):
+		await process_frame
+		var now_us: int = Time.get_ticks_usec()
+		var dt_us: int = maxi(1, now_us - prev_us)
+		var dt_ms: float = float(dt_us) / 1000.0
+		prev_us = now_us
+		frame_times.append(dt_ms)
+
+		var mon_fps: float = Performance.get_monitor(Performance.TIME_FPS)
+		var sample_fps: float = mon_fps if mon_fps > 0.0 else (1000.0 / dt_ms)
+		fps_samples.append(sample_fps)
+
+		process_sum += Performance.get_monitor(Performance.TIME_PROCESS) * 1000.0
+		physics_sum += Performance.get_monitor(Performance.TIME_PHYSICS_PROCESS) * 1000.0
+		draw_calls_sum += Performance.get_monitor(Performance.RENDER_TOTAL_DRAW_CALLS_IN_FRAME)
+		primitives_sum += Performance.get_monitor(Performance.RENDER_TOTAL_PRIMITIVES_IN_FRAME)
+		objects_sum += Performance.get_monitor(Performance.RENDER_TOTAL_OBJECTS_IN_FRAME)
+		video_mem_bytes = int(Performance.get_monitor(Performance.RENDER_VIDEO_MEM_USED))
+		static_mem_bytes = int(Performance.get_monitor(Performance.MEMORY_STATIC))
+
+	var elapsed_ms: float = snappedf(float(maxi(1, prev_us - start_us)) / 1000.0, 0.01)
+
+	frame_times.sort()
+	var n: int = frame_times.size()
+	var ft_sum: float = 0.0
+	for ft in frame_times:
+		ft_sum += ft
+	var ft_avg: float = ft_sum / float(n)
+	var idx_p50: int = int(floor(float(n - 1) * 0.50))
+	var idx_p95: int = int(floor(float(n - 1) * 0.95))
+	var ft_p50: float = frame_times[idx_p50]
+	var ft_p95: float = frame_times[idx_p95]
+	var ft_max: float = frame_times[n - 1]
+
+	var fps_sum: float = 0.0
+	var fps_min: float = fps_samples[0]
+	var fps_max: float = fps_samples[0]
+	for f in fps_samples:
+		fps_sum += f
+		if f < fps_min:
+			fps_min = f
+		if f > fps_max:
+			fps_max = f
+	var fps_avg: float = fps_sum / float(n)
+
+	return _ok({
+		"frames_sampled": frames,
+		"elapsed_ms": elapsed_ms,
+		"fps": {
+			"avg": snappedf(fps_avg, 0.01),
+			"min": snappedf(fps_min, 0.01),
+			"max": snappedf(fps_max, 0.01),
+		},
+		"frame_time_ms": {
+			"avg": snappedf(ft_avg, 0.01),
+			"p50": snappedf(ft_p50, 0.01),
+			"p95": snappedf(ft_p95, 0.01),
+			"max": snappedf(ft_max, 0.01),
+		},
+		"process_ms_avg": snappedf(process_sum / float(n), 0.01),
+		"physics_ms_avg": snappedf(physics_sum / float(n), 0.01),
+		"draw_calls_avg": snappedf(draw_calls_sum / float(n), 0.01),
+		"primitives_avg": snappedf(primitives_sum / float(n), 0.01),
+		"objects_avg": snappedf(objects_sum / float(n), 0.01),
+		"video_mem_bytes": video_mem_bytes,
+		"static_mem_bytes": static_mem_bytes,
 	})
 
 
