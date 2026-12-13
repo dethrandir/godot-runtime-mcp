@@ -2,13 +2,13 @@
 
 Zero-focus-steal virtual-display supervisor and [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for Godot 4 runtime automation.
 
-`godot-runtime-mcp` lets AI coding agents launch real Godot 4 scenes in an isolated headless Wayland (Weston) or Xvfb display, inspect live `Control` UI trees, run deterministic layout audits, drive mouse/keyboard input through Godot's `Input` pipeline, capture frame-accurate screenshots, and stream incremental logs — without opening desktop windows or stealing focus.
+`godot-runtime-mcp` lets AI coding agents launch real Godot 4 scenes in an isolated headless Wayland (Weston) or Xvfb display, inspect live `Control` UI and 3D scene trees, run deterministic layout audits, resize viewports live, sample frame-time/rendering metrics, drive mouse/hover/keyboard input through Godot's `Input` pipeline, capture frame-accurate screenshots, 3D orbit views, and FFmpeg video clips, and stream incremental logs — without opening desktop windows or stealing focus.
 
 ## Features
 
 - **Zero focus steal:** Spawns Godot inside an isolated `linux-weston-gl` (hardware Vulkan / OpenGL3) or `linux-xvfb` (Mesa `software_gl` / Lavapipe `software_vulkan`) session with host `DISPLAY`, `WAYLAND_DISPLAY`, and `WAYLAND_SOCKET` scrubbed.
 - **Warm compositor reuse:** `godot_reload` with `hard_restart: true` restarts Godot against the warm virtual display without tearing down Weston/Xvfb. Weston headless launches with `--backend=headless --renderer=gl --idle-time=0 --no-config` (default `desktop-shell`; `--shell=kiosk` is intentionally avoided because Weston 14.0.2's `kiosk-shell.so` segfaults when a second Wayland client connects on warm restarts).
-- **16 MCP tools over stdio:** Full session lifecycle, Control UI tree inspection, 4-check layout auditing, cropped/full PNG screenshots, incremental cursor-based log reading, real input injection, deterministic waits, property reads, and provenance-tagged method calls.
+- **22 MCP tools over stdio:** Full session lifecycle, live viewport resizing, Control UI & 3D scene tree inspection, 4-check layout auditing, frame/rendering performance telemetry, cropped/full PNG screenshots, read-only 3D orbit inspection, FFmpeg MP4/WebM motion clips, incremental cursor-based log reading, real input injection (including hover/tooltip checks), deterministic waits, property reads, and provenance-tagged method calls.
 - **Multi-agent `setup` & diagnostics:** Auto-discovers Godot 4, probes available display/renderer combinations (`init`, `probe`, `doctor`), and configures 17 coding agents (with JSONC support, OS-specific paths, env overrides, and `.bak` backups).
 
 ## Quickstart
@@ -46,6 +46,7 @@ Pass installer flags with `sh -s -- --dry-run` (supports `--no-init`, `--no-setu
 ### Prerequisites
 
 - **Godot 4** binary (4.x)
+- **FFmpeg** binary on `PATH` (or `GODOT_RUNTIME_MCP_FFMPEG`) — optional, required only for `godot_record_video`
 - **Rust toolchain** (1.75+ / 2021 edition, only required when building from source or if no prebuilt release exists for your platform)
 - **Linux virtual display dependencies:**
   - Fedora / RHEL: `sudo dnf install weston xorg-x11-server-Xvfb mesa-vulkan-drivers`
@@ -110,30 +111,36 @@ Configuration is stored in your user config directory (typically `~/.config/godo
 | `copilot-cli` | Copilot CLI | `.copilot/mcp-config.json` | `json:mcpServers` | `COPILOT_HOME` |
 | `zcode` | ZCode | `.zcode/cli/config.json` | `json:mcp.servers` | Nested `mcp.servers.<name>` + sets `features.mcp = true` on install |
 
-## MCP Tool Reference (16 Tools)
+## MCP Tool Reference (22 Tools)
 
 | Tool | Description | Key Parameters |
 | --- | --- | --- |
 | `godot_launch` | Launch a Godot 4 project inside an isolated virtual display | `project_path` (req), `scene`, `godot_executable`, `resolution`, `locale`, `renderer`, `gpu_index`, `isolated_user_dir`, `auto_import`, `extra_args`, `launch_timeout_ms` |
-| `godot_list_sessions` | List active sessions with status, scene, resolution, uptime, and `session_mutated` | — |
+| `godot_list_sessions` | List active sessions with scene, window/viewport size, uptime, and `session_mutated` | — |
 | `godot_reload` | Reload current scene, switch scenes, or restart Godot on the warm display | `session_id`, `scene`, `hard_restart` |
+| `godot_resize` | Resize the active session window and root viewport live without restarting | `session_id`, `resolution`, `width`, `height`, `settle_frames` |
 | `godot_stop` | Gracefully stop one or all sessions and tear down their virtual displays | `session_id`, `all` |
-| `godot_get_ui_tree` | Inspect runtime `Control` hierarchy with logical/screen rects, text, focus, visibility | `session_id`, `root_path`, `only_visible`, `interactive_only`, `max_depth` |
+| `godot_get_ui_tree` | Inspect runtime `Control` hierarchy with logical/screen rects, text, focus, visibility | `session_id`, `root_path`, `only_visible`, `interactive_only`, `max_depth`, `text_filter`, `name_filter`, `max_nodes` |
+| `godot_get_scene_tree` | Inspect general/3D runtime scene tree (`Node3D` transforms, world AABBs, `Camera3D` info) | `session_id`, `root_path`, `node_type`, `name_filter`, `max_depth`, `max_nodes` |
 | `godot_audit_layout` | Run deterministic UI geometry checks on visible `Control` nodes | `session_id`, `root_path`, `checks` (`out_of_viewport`, `sibling_overlap`, `zero_size_visible`, `text_overflow`) |
 | `godot_screenshot` | Capture full-viewport or node-cropped PNG with optional inline MCP image | `session_id`, `node_path`, `padding_px`, `output_path`, `inline_image`, `settle_frames` |
+| `godot_inspect_3d` | Capture a read-only 3D orbit camera close-up and unconditionally restore camera & UI | `session_id`, `node_path`, `target`, `distance`, `yaw_deg`, `pitch_deg`, `fov`, `near`, `far`, `hide_ui`, `settle_frames`, `output_path`, `inline_image` |
+| `godot_record_video` | Record a motion clip (`mp4` or `webm`) from the running viewport (requires `ffmpeg`) | `session_id`, `duration_ms`, `frames`, `fps`, `format`, `output_path` |
 | `godot_get_logs` | Read incremental stdout/stderr entries using sequence cursors | `session_id`, `since_cursor`, `level` (`all`, `warnings`, `errors`), `limit` |
+| `godot_get_metrics` | Sample live FPS, frame-time percentiles, draw calls, primitives, objects, and memory | `session_id`, `frames` (`1..=300`, default `30`) |
 | `godot_click` | Click a `Control` (`node_path`, `%UniqueName`, `text`) or screen/logical coordinates | `session_id`, `node_path`, `text`, `text_match`, `match_index`, `x`, `y`, `coordinate_space`, `button`, `double_click`, `modifiers`, `warp_mouse`, `force` |
+| `godot_hover` | Hover over a `Control` (including disabled controls for tooltips), point, or `park: true` | `session_id`, `node_path`, `text`, `text_match`, `match_index`, `x`, `y`, `coordinate_space`, `park`, `dwell_ms`, `settle_frames`, `force` |
 | `godot_type` | Type text into the focused `Control` (optionally clicking `node_path` first) | `text` (req), `session_id`, `node_path`, `clear_first`, `submit` |
 | `godot_key` | Dispatch key press/release events with modifiers and repeat count | `key` (req), `session_id`, `modifiers`, `repeat` |
 | `godot_scroll` | Send mouse wheel scroll events at a `node_path` or coordinates | `direction` (req: `up`, `down`, `left`, `right`), `session_id`, `node_path`, `x`, `y`, `steps`, `coordinate_space` |
 | `godot_drag` | Drag pointer from one `node_path`/coordinate endpoint to another | `from` (req), `to` (req), `session_id`, `button`, `steps`, `coordinate_space` |
-| `godot_wait_until` | Wait deterministically for a scene/UI condition (`timeout_ms` up to `600000`) | `condition` (req: `node_exists`, `node_visible`, `node_hidden`, `text_contains`, `layout_stable`, `frames`), `session_id`, `node_path`, `text`, `frames`, `timeout_ms` |
+| `godot_wait_until` | Wait deterministically for a scene/UI condition (`timeout_ms` up to `600000`) | `condition` (req: `node_exists`, `node_visible`, `node_hidden`, `text_contains`, `layout_stable`, `frames`, `property_equals`), `session_id`, `node_path`, `text`, `property`, `value`, `tolerance`, `frames`, `timeout_ms` |
 | `godot_get_property` | Read a runtime Node property (including dotted sub-properties like `modulate.a`) | `node_path` (req), `property` (req), `session_id` |
 | `godot_call` | Invoke a method on a runtime Node (marks `session_mutated: true`) | `node_path` (req), `method` (req), `args`, `session_id` |
 
 ### Evidence & Provenance
 
-Observation and lifecycle tools emit `"evidence_class": "observed"` and GUI input tools (`godot_click`, `godot_type`, `godot_key`, `godot_scroll`, `godot_drag`) emit `"evidence_class": "gui_input"`; neither mutates session state. Calling `godot_call` flips the session's `session_mutated` flag to `true` and reports `"evidence_class": "state_mutated"`. Session-status (`godot_launch`, `godot_list_sessions`, `godot_reload`), `godot_screenshot`, and `godot_call` payloads report `session_mutated` so agents know whether runtime state was altered outside normal user input; `godot_reload` with `hard_restart: true` resets `session_mutated` back to `false`.
+Observation and lifecycle tools (`godot_launch`, `godot_list_sessions`, `godot_reload`, `godot_resize`, `godot_stop`, `godot_get_ui_tree`, `godot_get_scene_tree`, `godot_audit_layout`, `godot_screenshot`, `godot_record_video`, `godot_get_logs`, `godot_get_metrics`, `godot_wait_until`, `godot_get_property`) emit `"evidence_class": "observed"`, and GUI input tools (`godot_click`, `godot_hover`, `godot_type`, `godot_key`, `godot_scroll`, `godot_drag`) emit `"evidence_class": "gui_input"`; neither mutates session state. `godot_inspect_3d` emits `"evidence_class": "inspection_camera"` and unconditionally restores the active camera and UI visibility without flipping `session_mutated`. Calling `godot_call` flips the session's `session_mutated` flag to `true` and reports `"evidence_class": "state_mutated"`. Session-status (`godot_launch`, `godot_list_sessions`, `godot_reload`), capture (`godot_screenshot`, `godot_inspect_3d`, `godot_record_video`), and `godot_call` payloads report `session_mutated` so agents know whether runtime state was altered outside normal user input; `godot_reload` with `hard_restart: true` resets `session_mutated` back to `false`.
 
 ## Architecture
 
