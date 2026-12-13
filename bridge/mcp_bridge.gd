@@ -212,6 +212,8 @@ func _dispatch(req: Dictionary) -> void:
 			outcome = await _handle_screenshot(params)
 		"click":
 			outcome = await _handle_click(params)
+		"hover":
+			outcome = await _handle_hover(params)
 		"type":
 			outcome = await _handle_type(params)
 		"key":
@@ -784,7 +786,11 @@ func _walk_ui_tree(
 	only_visible: bool,
 	interactive_only: bool,
 	depth: int,
-	max_depth: int
+	max_depth: int,
+	text_filter: String = "",
+	name_filter: String = "",
+	max_nodes: int = -1,
+	state: Dictionary = {}
 ) -> Array[Dictionary]:
 	var results: Array[Dictionary] = []
 	if depth > max_depth:
@@ -800,12 +806,37 @@ func _walk_ui_tree(
 		if only_visible and not c.is_visible_in_tree():
 			return results
 
+		var matches_interactive: bool = (not interactive_only) or _is_interactive_control(c)
+		var matches_text: bool = text_filter.is_empty() or _extract_control_text(c).to_lower().contains(text_filter)
+		var matches_name: bool = name_filter.is_empty() or str(c.name).to_lower().contains(name_filter)
+		var include_self: bool = matches_interactive and matches_text and matches_name
+
+		if include_self:
+			if max_nodes > 0 and int(state.get("count", 0)) >= max_nodes:
+				state["truncated"] = true
+				return results
+			state["count"] = int(state.get("count", 0)) + 1
+
 		var child_entries: Array[Dictionary] = []
 		if depth < max_depth:
 			for child in c.get_children():
-				child_entries.append_array(_walk_ui_tree(child, only_visible, interactive_only, depth + 1, max_depth))
+				child_entries.append_array(
+					_walk_ui_tree(
+						child,
+						only_visible,
+						interactive_only,
+						depth + 1,
+						max_depth,
+						text_filter,
+						name_filter,
+						max_nodes,
+						state
+					)
+				)
+				if max_nodes > 0 and bool(state.get("truncated", false)):
+					break
 
-		if interactive_only and not _is_interactive_control(c):
+		if not include_self:
 			return child_entries
 
 		var entry: Dictionary = _serialize_control(c)
@@ -814,7 +845,21 @@ func _walk_ui_tree(
 		return results
 
 	for child in node.get_children():
-		results.append_array(_walk_ui_tree(child, only_visible, interactive_only, depth + 1, max_depth))
+		results.append_array(
+			_walk_ui_tree(
+				child,
+				only_visible,
+				interactive_only,
+				depth + 1,
+				max_depth,
+				text_filter,
+				name_filter,
+				max_nodes,
+				state
+			)
+		)
+		if max_nodes > 0 and bool(state.get("truncated", false)):
+			break
 	return results
 
 
@@ -823,14 +868,36 @@ func _handle_get_ui_tree(params: Dictionary) -> Dictionary:
 	var only_visible: bool = bool(params.get("only_visible", true))
 	var interactive_only: bool = bool(params.get("interactive_only", false))
 	var max_depth: int = int(params.get("max_depth", 12))
+	var text_filter: String = ""
+	if params.has("text_filter") and params["text_filter"] != null:
+		text_filter = str(params["text_filter"]).to_lower()
+	var name_filter: String = ""
+	if params.has("name_filter") and params["name_filter"] != null:
+		name_filter = str(params["name_filter"]).to_lower()
+	var max_nodes: int = -1
+	if params.has("max_nodes") and params["max_nodes"] != null:
+		max_nodes = int(params["max_nodes"])
+		if max_nodes < 1:
+			return _err(ERR_INVALID_PARAMS, "max_nodes must be >= 1")
 
 	var root_node: Node = _find_node(root_path)
 	if root_node == null:
 		return _err(ERR_NODE_NOT_FOUND, "root_path not found: %s" % root_path)
 
+	var state: Dictionary = {"count": 0, "truncated": false}
 	var tree_val: Variant = null
 	if root_node is Control:
-		var entries: Array[Dictionary] = _walk_ui_tree(root_node, only_visible, interactive_only, 0, max_depth)
+		var entries: Array[Dictionary] = _walk_ui_tree(
+			root_node,
+			only_visible,
+			interactive_only,
+			0,
+			max_depth,
+			text_filter,
+			name_filter,
+			max_nodes,
+			state
+		)
 		if entries.size() == 1:
 			tree_val = entries[0]
 		else:
@@ -844,7 +911,21 @@ func _handle_get_ui_tree(params: Dictionary) -> Dictionary:
 	else:
 		var child_entries: Array[Dictionary] = []
 		for child in root_node.get_children():
-			child_entries.append_array(_walk_ui_tree(child, only_visible, interactive_only, 1, max_depth))
+			child_entries.append_array(
+				_walk_ui_tree(
+					child,
+					only_visible,
+					interactive_only,
+					1,
+					max_depth,
+					text_filter,
+					name_filter,
+					max_nodes,
+					state
+				)
+			)
+			if max_nodes > 0 and bool(state.get("truncated", false)):
+				break
 		tree_val = {
 			"path": str(root_node.get_path()),
 			"name": str(root_node.name),
@@ -857,6 +938,7 @@ func _handle_get_ui_tree(params: Dictionary) -> Dictionary:
 		"window_size": _get_window_size(),
 		"viewport_size": _get_viewport_size(),
 		"focused_path": _get_focused_path(),
+		"truncated": bool(state["truncated"]),
 		"tree": tree_val,
 	})
 
@@ -1262,6 +1344,72 @@ func _handle_click(params: Dictionary) -> Dictionary:
 	})
 
 
+func _handle_hover(params: Dictionary) -> Dictionary:
+	var park: bool = bool(params.get("park", false))
+	var dwell_ms: int = clampi(int(params.get("dwell_ms", 0)), 0, 5000)
+	var settle_frames: int = maxi(0, int(params.get("settle_frames", 2)))
+	var force: bool = bool(params.get("force", false))
+
+	var has_selector: bool = (
+		(params.has("node_path") and params["node_path"] != null and not str(params["node_path"]).is_empty())
+		or (params.has("text") and params["text"] != null)
+	)
+
+	var resolved_path: Variant = null
+	var hover_pos: Vector2 = Vector2.ZERO
+
+	if park:
+		hover_pos = Vector2.ZERO
+		resolved_path = null
+	elif has_selector:
+		var sel: Dictionary = _resolve_control(params)
+		if sel.has("error"):
+			return sel
+		var target: Control = sel["control"]
+		resolved_path = str(target.get_path())
+
+		if not force:
+			if not _is_node_visible_respecting_layers(target):
+				return _err(ERR_NOT_VISIBLE, "Target node is not visible: %s" % resolved_path)
+			await _ensure_scrolled_into_view(target)
+			var srect: Rect2 = _control_screen_rect(target)
+			if srect.size.x <= 0.0 or srect.size.y <= 0.0:
+				return _err(ERR_ZERO_SIZE, "Target node has zero size: %s" % resolved_path)
+			hover_pos = srect.get_center()
+		else:
+			await _ensure_scrolled_into_view(target)
+			var srect_force: Rect2 = _control_screen_rect(target)
+			hover_pos = srect_force.get_center()
+	elif params.has("x") and params.has("y") and params["x"] != null and params["y"] != null:
+		var coord_space: String = str(params.get("coordinate_space", "screen"))
+		var pt_res: Dictionary = _resolve_point(float(params["x"]), float(params["y"]), coord_space)
+		if pt_res.has("error"):
+			return pt_res
+		hover_pos = pt_res["pos"]
+	else:
+		return _err(ERR_INVALID_PARAMS, "hover requires node_path, text, x+y coordinates, or park=true")
+
+	Input.warp_mouse(hover_pos)
+	var motion := InputEventMouseMotion.new()
+	motion.position = hover_pos
+	motion.global_position = hover_pos
+	Input.parse_input_event(motion)
+
+	for _i in range(settle_frames):
+		await process_frame
+
+	if dwell_ms > 0:
+		var start_ms: int = Time.get_ticks_msec()
+		while Time.get_ticks_msec() - start_ms < dwell_ms:
+			await process_frame
+
+	return _ok({
+		"resolved_node_path": resolved_path,
+		"hovered_screen_pos": [snappedf(hover_pos.x, 0.01), snappedf(hover_pos.y, 0.01)],
+		"parked": park,
+	})
+
+
 func _send_key_press(keycode: int, unicode: int, modifiers: Variant) -> void:
 	var down := InputEventKey.new()
 	down.keycode = keycode as Key
@@ -1571,7 +1719,58 @@ func _layout_snapshot(root_node: Node) -> Dictionary:
 	return snap
 
 
-func _check_wait_condition(condition: String, node_path: String, expected_text: String) -> Dictionary:
+func _json_values_equal(actual: Variant, expected: Variant, tolerance: float) -> bool:
+	if actual == null or expected == null:
+		return actual == null and expected == null
+
+	var actual_is_num: bool = (actual is int) or (actual is float)
+	var expected_is_num: bool = (expected is int) or (expected is float)
+	if actual_is_num or expected_is_num:
+		if not (actual_is_num and expected_is_num):
+			return false
+		return absf(float(actual) - float(expected)) <= tolerance
+
+	if actual is bool or expected is bool:
+		return (actual is bool) and (expected is bool) and (bool(actual) == bool(expected))
+
+	if actual is String or expected is String:
+		return (actual is String) and (expected is String) and (str(actual) == str(expected))
+
+	if actual is Array or expected is Array:
+		if not (actual is Array and expected is Array):
+			return false
+		var a_arr: Array = actual
+		var e_arr: Array = expected
+		if a_arr.size() != e_arr.size():
+			return false
+		for i in range(a_arr.size()):
+			if not _json_values_equal(a_arr[i], e_arr[i], tolerance):
+				return false
+		return true
+
+	if actual is Dictionary or expected is Dictionary:
+		if not (actual is Dictionary and expected is Dictionary):
+			return false
+		var a_dict: Dictionary = actual
+		var e_dict: Dictionary = expected
+		if a_dict.size() != e_dict.size():
+			return false
+		for k in e_dict.keys():
+			if not a_dict.has(k):
+				return false
+			if not _json_values_equal(a_dict[k], e_dict[k], tolerance):
+				return false
+		return true
+
+	return typeof(actual) == typeof(expected) and actual == expected
+
+
+func _check_wait_condition(
+	condition: String,
+	node_path: String,
+	expected_text: String,
+	params: Dictionary
+) -> Dictionary:
 	match condition:
 		"node_exists":
 			if node_path.is_empty():
@@ -1606,6 +1805,40 @@ func _check_wait_condition(condition: String, node_path: String, expected_text: 
 				return {"satisfied": false, "state": {"exists": false}}
 			var actual: String = _extract_control_text(n)
 			return {"satisfied": actual.contains(expected_text), "state": {"exists": true, "text": actual}}
+		"property_equals":
+			if node_path.is_empty():
+				return {"error": _err(ERR_INVALID_PARAMS, "node_path is required for condition 'property_equals'")}
+			var prop_path: String = str(params.get("property", "")).strip_edges()
+			if prop_path.is_empty():
+				return {"error": _err(ERR_INVALID_PARAMS, "property is required for condition 'property_equals'")}
+			var tolerance: float = float(params.get("tolerance", 0.0001))
+			if tolerance < 0.0:
+				return {"error": _err(ERR_INVALID_PARAMS, "tolerance must be >= 0")}
+			var expected_val: Variant = params.get("value", null)
+			var n: Node = _find_node(node_path)
+			if n == null:
+				return {"satisfied": false, "state": {"exists": false}}
+			var prop_res: Dictionary = _get_dotted_property(n, prop_path)
+			if prop_res.has("error"):
+				var err_dict: Dictionary = prop_res["error"]
+				return {
+					"satisfied": false,
+					"state": {
+						"exists": true,
+						"property": prop_path,
+						"error": str(err_dict.get("message", "Property error")),
+					},
+				}
+			var actual_json: Variant = _variant_to_json(prop_res["value"])
+			var matched: bool = _json_values_equal(actual_json, expected_val, tolerance)
+			return {
+				"satisfied": matched,
+				"state": {
+					"exists": true,
+					"property": prop_path,
+					"value": actual_json,
+				},
+			}
 		_:
 			return {"error": _err(ERR_INVALID_PARAMS, "Unknown wait_until condition: '%s'" % condition)}
 
@@ -1665,7 +1898,7 @@ func _handle_wait_until(params: Dictionary) -> Dictionary:
 				)
 
 	while true:
-		var check: Dictionary = _check_wait_condition(condition, node_path, expected_text)
+		var check: Dictionary = _check_wait_condition(condition, node_path, expected_text, params)
 		if check.has("error"):
 			return check["error"]
 		if bool(check.get("satisfied", false)):

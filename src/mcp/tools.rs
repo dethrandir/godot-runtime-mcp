@@ -21,6 +21,10 @@ const DEFAULT_DRAG_STEPS: i64 = 8;
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 5_000;
 const MAX_WAIT_TIMEOUT_MS: u64 = 600_000;
 const WAIT_RPC_BUFFER_MS: u64 = 5_000;
+const MAX_HOVER_DWELL_MS: i64 = 5_000;
+const DEFAULT_HOVER_SETTLE_FRAMES: i64 = 2;
+const HOVER_RPC_BUFFER_MS: u64 = 10_000;
+const DEFAULT_PROPERTY_TOLERANCE: f64 = 0.0001;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallOutput {
@@ -217,6 +221,19 @@ pub fn tool_definitions() -> Vec<Value> {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Maximum tree traversal depth (default 12)."
+                    },
+                    "text_filter": {
+                        "type": "string",
+                        "description": "Case-insensitive substring filter on Control text (flattens matching descendants)."
+                    },
+                    "name_filter": {
+                        "type": "string",
+                        "description": "Case-insensitive substring filter on Control node name (flattens matching descendants)."
+                    },
+                    "max_nodes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum number of Control nodes to return (sets truncated: true when exceeded)."
                     }
                 }
             }
@@ -348,6 +365,54 @@ pub fn tool_definitions() -> Vec<Value> {
                     "force": {
                         "type": "boolean",
                         "description": "Bypass visibility/disabled/occlusion actionability checks (default false)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "godot_hover",
+            "description": "Move/hover the mouse pointer over a Control (including disabled Controls for tooltip testing), an explicit point, or park at (0, 0).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "node_path": { "type": "string" },
+                    "text": { "type": "string" },
+                    "text_match": {
+                        "type": "string",
+                        "enum": ["exact", "contains"],
+                        "description": "Text matching mode when selecting by text (default \"exact\")."
+                    },
+                    "match_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "0-based disambiguation index when multiple visible controls match text."
+                    },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "coordinate_space": {
+                        "type": "string",
+                        "enum": ["screen", "logical"],
+                        "description": "Coordinate space for x/y (default \"screen\")."
+                    },
+                    "park": {
+                        "type": "boolean",
+                        "description": "Park pointer at (0, 0) away from UI controls (default false)."
+                    },
+                    "dwell_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 5000,
+                        "description": "Duration in milliseconds to dwell after moving pointer (0..=5000, default 0)."
+                    },
+                    "settle_frames": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of process frames to wait after moving pointer (default 2)."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Bypass visibility and zero-size actionability checks (default false)."
                     }
                 }
             }
@@ -490,11 +555,24 @@ pub fn tool_definitions() -> Vec<Value> {
                             "node_hidden",
                             "text_contains",
                             "layout_stable",
-                            "frames"
+                            "frames",
+                            "property_equals"
                         ]
                     },
                     "node_path": { "type": "string" },
                     "text": { "type": "string" },
+                    "property": {
+                        "type": "string",
+                        "description": "Property path (including dotted sub-properties) for condition \"property_equals\"."
+                    },
+                    "value": {
+                        "description": "Expected JSON value for condition \"property_equals\"."
+                    },
+                    "tolerance": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "Numeric comparison tolerance for condition \"property_equals\" (default 0.0001)."
+                    },
                     "frames": {
                         "type": "integer",
                         "minimum": 1
@@ -567,6 +645,7 @@ pub(crate) async fn dispatch_tool_with_config(
         "godot_screenshot" => handle_screenshot(manager, map).await,
         "godot_get_logs" => handle_get_logs(manager, map).await,
         "godot_click" => handle_click(manager, map).await,
+        "godot_hover" => handle_hover(manager, map).await,
         "godot_type" => handle_type(manager, map).await,
         "godot_key" => handle_key(manager, map).await,
         "godot_scroll" => handle_scroll(manager, map).await,
@@ -741,13 +820,38 @@ async fn handle_get_ui_tree(manager: &SessionManager, map: Map<String, Value>) -
         Ok(None) => DEFAULT_MAX_DEPTH,
         Err(out) => return out,
     };
+    let text_filter = match optional_non_empty_str(&map, "text_filter") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let name_filter = match optional_non_empty_str(&map, "name_filter") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let max_nodes = match optional_i64(&map, "max_nodes") {
+        Ok(Some(n)) if n < 1 => {
+            return ToolCallOutput::invalid_params("max_nodes must be >= 1");
+        }
+        Ok(Some(n)) => Some(n),
+        Ok(None) => None,
+        Err(out) => return out,
+    };
 
-    let params = json!({
+    let mut params = json!({
         "root_path": root_path,
         "only_visible": only_visible,
         "interactive_only": interactive_only,
         "max_depth": max_depth,
     });
+    if let Some(tf) = text_filter {
+        params["text_filter"] = json!(tf);
+    }
+    if let Some(nf) = name_filter {
+        params["name_filter"] = json!(nf);
+    }
+    if let Some(mn) = max_nodes {
+        params["max_nodes"] = json!(mn);
+    }
     call_bridge_json(manager, session_id.as_deref(), "get_ui_tree", params, false).await
 }
 
@@ -953,6 +1057,64 @@ async fn handle_click(manager: &SessionManager, map: Map<String, Value>) -> Tool
     .await
 }
 
+async fn handle_hover(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    if let Err(out) = validate_optional_number(&map, "x").and(validate_optional_number(&map, "y")) {
+        return out;
+    }
+    let park = match optional_bool(&map, "park", false) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let force = match optional_bool(&map, "force", false) {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let dwell_ms = match optional_i64(&map, "dwell_ms") {
+        Ok(Some(d)) if !(0..=MAX_HOVER_DWELL_MS).contains(&d) => {
+            return ToolCallOutput::invalid_params(format!(
+                "dwell_ms must be between 0 and {MAX_HOVER_DWELL_MS}"
+            ));
+        }
+        Ok(Some(d)) => d,
+        Ok(None) => 0,
+        Err(out) => return out,
+    };
+    let settle_frames = match optional_i64(&map, "settle_frames") {
+        Ok(Some(f)) if f < 0 => {
+            return ToolCallOutput::invalid_params("settle_frames must be >= 0");
+        }
+        Ok(Some(f)) => f,
+        Ok(None) => DEFAULT_HOVER_SETTLE_FRAMES,
+        Err(out) => return out,
+    };
+
+    let mut bridge_params = map;
+    bridge_params.remove("session_id");
+    bridge_params.insert("park".to_string(), json!(park));
+    bridge_params.insert("force".to_string(), json!(force));
+    bridge_params.insert("dwell_ms".to_string(), json!(dwell_ms));
+    bridge_params.insert("settle_frames".to_string(), json!(settle_frames));
+
+    let rpc_timeout = Duration::from_millis((dwell_ms as u64).saturating_add(HOVER_RPC_BUFFER_MS));
+    match manager
+        .call_bridge_with_timeout(
+            session_id.as_deref(),
+            "hover",
+            Value::Object(bridge_params),
+            false,
+            Some(rpc_timeout),
+        )
+        .await
+    {
+        Ok((result, _)) => ToolCallOutput::ok_json(result),
+        Err(err) => ToolCallOutput::from_mcp_error(&err),
+    }
+}
+
 async fn handle_type(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
     let session_id = match optional_non_empty_str(&map, "session_id") {
         Ok(v) => v,
@@ -1095,6 +1257,27 @@ async fn handle_wait_until(manager: &SessionManager, map: Map<String, Value>) ->
         Ok(c) => c,
         Err(out) => return out,
     };
+    let tolerance = match map.get("tolerance") {
+        None | Some(Value::Null) => DEFAULT_PROPERTY_TOLERANCE,
+        Some(Value::Number(n)) => {
+            let Some(v) = n.as_f64() else {
+                return ToolCallOutput::invalid_params("tolerance must be a finite number");
+            };
+            if !v.is_finite() || v < 0.0 {
+                return ToolCallOutput::invalid_params("tolerance must be >= 0");
+            }
+            v
+        }
+        Some(_) => return ToolCallOutput::invalid_params("tolerance must be a number"),
+    };
+    if condition == "property_equals" {
+        if let Err(out) = require_non_empty_str(&map, "node_path") {
+            return out;
+        }
+        if let Err(out) = require_non_empty_str(&map, "property") {
+            return out;
+        }
+    }
     let timeout_ms = match optional_i64(&map, "timeout_ms") {
         Ok(Some(t)) if t < 1 => {
             return ToolCallOutput::invalid_params("timeout_ms must be >= 1");
@@ -1113,6 +1296,7 @@ async fn handle_wait_until(manager: &SessionManager, map: Map<String, Value>) ->
     bridge_params.remove("session_id");
     bridge_params.insert("condition".to_string(), json!(condition));
     bridge_params.insert("timeout_ms".to_string(), json!(timeout_ms));
+    bridge_params.insert("tolerance".to_string(), json!(tolerance));
 
     let rpc_timeout = Duration::from_millis(timeout_ms.saturating_add(WAIT_RPC_BUFFER_MS));
     match manager
@@ -1383,9 +1567,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn test_tool_definitions_contain_all_16_tools_with_schemas() {
+    fn test_tool_definitions_contain_all_17_tools_with_schemas() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 16);
+        assert_eq!(defs.len(), 17);
 
         let expected: BTreeSet<&str> = [
             "godot_launch",
@@ -1397,6 +1581,7 @@ mod tests {
             "godot_screenshot",
             "godot_get_logs",
             "godot_click",
+            "godot_hover",
             "godot_type",
             "godot_key",
             "godot_scroll",
@@ -1466,6 +1651,43 @@ mod tests {
         let wait_err: Value =
             serde_json::from_str(wait_too_large.content[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(wait_err["error"], "invalid_params");
+
+        for bad_hover in [
+            json!({ "node_path": "%ActionButton", "dwell_ms": -1 }),
+            json!({ "node_path": "%ActionButton", "dwell_ms": 5001 }),
+            json!({ "node_path": "%ActionButton", "settle_frames": -1 }),
+        ] {
+            let out = dispatch_tool(&manager, "godot_hover", bad_hover).await;
+            assert!(out.is_error);
+            let err: Value =
+                serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(err["error"], "invalid_params");
+        }
+
+        let bad_max_nodes =
+            dispatch_tool(&manager, "godot_get_ui_tree", json!({ "max_nodes": 0 })).await;
+        assert!(bad_max_nodes.is_error);
+        let max_nodes_err: Value =
+            serde_json::from_str(bad_max_nodes.content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(max_nodes_err["error"], "invalid_params");
+
+        for bad_prop_wait in [
+            json!({ "condition": "property_equals", "property": "text", "value": "x" }),
+            json!({ "condition": "property_equals", "node_path": "/root/Main", "value": "x" }),
+            json!({
+                "condition": "property_equals",
+                "node_path": "/root/Main",
+                "property": "modulate.a",
+                "value": 1.0,
+                "tolerance": -0.1
+            }),
+        ] {
+            let out = dispatch_tool(&manager, "godot_wait_until", bad_prop_wait).await;
+            assert!(out.is_error);
+            let err: Value =
+                serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(err["error"], "invalid_params");
+        }
     }
 
     #[cfg(target_os = "linux")]

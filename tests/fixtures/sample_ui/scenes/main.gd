@@ -7,9 +7,12 @@ extends Control
 @onready var modal_overlay: ColorRect = $ModalOverlay
 @onready var defect_panel: Control = $DefectPanel
 
+var hover_count: int = 0
+
 
 func _ready() -> void:
 	action_button.pressed.connect(_on_action_pressed)
+	action_button.mouse_entered.connect(func() -> void: hover_count += 1)
 	name_input.text_submitted.connect(_on_name_submitted)
 
 

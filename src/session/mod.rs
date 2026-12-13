@@ -880,7 +880,10 @@ async fn hard_restart_session(
 fn attach_evidence_class(method: &str, mutates_state: bool, result: &mut Value) {
     let evidence_class = if mutates_state || method == "call" {
         "state_mutated"
-    } else if matches!(method, "click" | "type" | "key" | "scroll" | "drag") {
+    } else if matches!(
+        method,
+        "click" | "hover" | "type" | "key" | "scroll" | "drag"
+    ) {
         "gui_input"
     } else {
         "observed"
@@ -1474,6 +1477,10 @@ mod tests {
         let mut click_val = json!({ "resolved_node_path": "/root/Main/Btn" });
         attach_evidence_class("click", false, &mut click_val);
         assert_eq!(click_val["evidence_class"], "gui_input");
+
+        let mut hover_val = json!({ "resolved_node_path": "/root/Main/Btn" });
+        attach_evidence_class("hover", false, &mut hover_val);
+        assert_eq!(hover_val["evidence_class"], "gui_input");
 
         let mut tree_val = json!({ "tree": {} });
         attach_evidence_class("get_ui_tree", false, &mut tree_val);

@@ -9,7 +9,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-const EXPECTED_TOOLS: [&str; 16] = [
+const EXPECTED_TOOLS: [&str; 17] = [
     "godot_launch",
     "godot_list_sessions",
     "godot_reload",
@@ -19,6 +19,7 @@ const EXPECTED_TOOLS: [&str; 16] = [
     "godot_screenshot",
     "godot_get_logs",
     "godot_click",
+    "godot_hover",
     "godot_type",
     "godot_key",
     "godot_scroll",
@@ -179,7 +180,7 @@ fn assert_pid_dead(pid: u32) {
 }
 
 #[test]
-fn test_mcp_initialize_and_list_all_16_tools() {
+fn test_mcp_initialize_and_list_all_17_tools() {
     let mut client = McpTestClient::spawn();
 
     client.send_json(&json!({
@@ -593,6 +594,290 @@ async fn test_mcp_wait_until_timeout_exceeding_command_timeout_preserves_session
     assert!(
         !tree_out.is_error,
         "session should still respond after wait_until timeout: {tree_out:?}"
+    );
+
+    let stop_out =
+        godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_stop", json!({ "all": true })).await;
+    assert!(!stop_out.is_error, "godot_stop failed: {stop_out:?}");
+    assert!(manager.list_sessions().await.is_empty());
+}
+
+fn collect_control_names(node: &Value, out: &mut Vec<String>) {
+    if node.get("screen_rect").is_some() {
+        if let Some(name) = node["name"].as_str() {
+            out.push(name.to_string());
+        }
+    }
+    if let Some(children) = node["children"].as_array() {
+        for child in children {
+            collect_control_names(child, out);
+        }
+    }
+}
+
+fn parse_tool_json(out: &godot_runtime_mcp::mcp::ToolCallOutput) -> Value {
+    serde_json::from_str(
+        out.content[0]["text"]
+            .as_str()
+            .expect("tool output text content"),
+    )
+    .expect("valid tool JSON payload")
+}
+
+#[tokio::test]
+async fn test_mcp_hover_ui_tree_filters_and_property_equals() {
+    if !has_godot_available() {
+        eprintln!("skipping live hover/ui_tree/property_equals test: no Godot 4 executable found");
+        return;
+    }
+    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
+        eprintln!(
+            "skipping live hover/ui_tree/property_equals test: neither weston nor Xvfb found in PATH"
+        );
+        return;
+    }
+
+    let manager = godot_runtime_mcp::session::SessionManager::new(None);
+    let launch_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_launch",
+        json!({
+            "project_path": fixture_project_path(),
+            "auto_import": true,
+            "resolution": "1280x720",
+            "launch_timeout_ms": 30000
+        }),
+    )
+    .await;
+    assert!(!launch_out.is_error, "launch failed: {launch_out:?}");
+
+    // 1. Hover ActionButton -> increments hover_count and returns evidence_class: gui_input.
+    let hover_action_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_hover",
+        json!({ "node_path": "%ActionButton" }),
+    )
+    .await;
+    assert!(
+        !hover_action_out.is_error,
+        "godot_hover on %ActionButton failed: {hover_action_out:?}"
+    );
+    let hover_action_val = parse_tool_json(&hover_action_out);
+    assert_eq!(hover_action_val["evidence_class"], "gui_input");
+    assert_eq!(
+        hover_action_val["resolved_node_path"],
+        "/root/Main/MainLayout/ActionButton"
+    );
+    assert_eq!(hover_action_val["parked"], false);
+    assert_eq!(
+        hover_action_val["hovered_screen_pos"]
+            .as_array()
+            .expect("hovered_screen_pos array")
+            .len(),
+        2
+    );
+
+    let hover_count_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_property",
+        json!({ "node_path": "/root/Main", "property": "hover_count" }),
+    )
+    .await;
+    assert!(
+        !hover_count_out.is_error,
+        "godot_get_property hover_count failed: {hover_count_out:?}"
+    );
+    let hover_count_val = parse_tool_json(&hover_count_out);
+    assert!(
+        hover_count_val["value"].as_i64().unwrap_or(0) >= 1,
+        "expected hover_count >= 1, got {hover_count_val}"
+    );
+
+    // 2. Hover DisabledButton -> succeeds (does not return ERR_DISABLED).
+    let hover_disabled_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_hover",
+        json!({ "node_path": "/root/Main/MainLayout/DisabledButton" }),
+    )
+    .await;
+    assert!(
+        !hover_disabled_out.is_error,
+        "godot_hover on DisabledButton failed: {hover_disabled_out:?}"
+    );
+    let hover_disabled_val = parse_tool_json(&hover_disabled_out);
+    assert_eq!(hover_disabled_val["evidence_class"], "gui_input");
+    assert_eq!(hover_disabled_val["parked"], false);
+    assert_eq!(
+        hover_disabled_val["hovered_screen_pos"]
+            .as_array()
+            .expect("hovered_screen_pos array")
+            .len(),
+        2
+    );
+
+    // 3. Hover with park: true -> parked: true and hovered_screen_pos == [0.0, 0.0].
+    let hover_park_out =
+        godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_hover", json!({ "park": true }))
+            .await;
+    assert!(
+        !hover_park_out.is_error,
+        "godot_hover park failed: {hover_park_out:?}"
+    );
+    let hover_park_val = parse_tool_json(&hover_park_out);
+    assert_eq!(hover_park_val["parked"], true);
+    assert_eq!(hover_park_val["hovered_screen_pos"], json!([0.0, 0.0]));
+    assert_eq!(hover_park_val["evidence_class"], "gui_input");
+
+    // 4. UI tree filters: text_filter, name_filter, max_nodes.
+    let tree_text_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_ui_tree",
+        json!({ "text_filter": "increment" }),
+    )
+    .await;
+    assert!(
+        !tree_text_out.is_error,
+        "godot_get_ui_tree text_filter failed: {tree_text_out:?}"
+    );
+    let tree_text_val = parse_tool_json(&tree_text_out);
+    assert_eq!(tree_text_val["truncated"], false);
+    let mut text_names = Vec::new();
+    collect_control_names(&tree_text_val["tree"], &mut text_names);
+    assert_eq!(text_names, vec!["ActionButton".to_string()]);
+
+    let tree_name_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_ui_tree",
+        json!({ "name_filter": "Dup" }),
+    )
+    .await;
+    assert!(
+        !tree_name_out.is_error,
+        "godot_get_ui_tree name_filter failed: {tree_name_out:?}"
+    );
+    let tree_name_val = parse_tool_json(&tree_name_out);
+    assert_eq!(tree_name_val["truncated"], false);
+    let mut dup_names = Vec::new();
+    collect_control_names(&tree_name_val["tree"], &mut dup_names);
+    assert!(
+        dup_names.contains(&"DupFirst".to_string()) && dup_names.contains(&"DupSecond".to_string()),
+        "expected DupFirst and DupSecond in {dup_names:?}"
+    );
+
+    let tree_max_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_ui_tree",
+        json!({ "max_nodes": 2 }),
+    )
+    .await;
+    assert!(
+        !tree_max_out.is_error,
+        "godot_get_ui_tree max_nodes failed: {tree_max_out:?}"
+    );
+    let tree_max_val = parse_tool_json(&tree_max_out);
+    assert_eq!(tree_max_val["truncated"], true);
+    let mut max_names = Vec::new();
+    collect_control_names(&tree_max_val["tree"], &mut max_names);
+    assert!(
+        max_names.len() <= 2,
+        "expected at most 2 control nodes, got {}: {max_names:?}",
+        max_names.len()
+    );
+
+    // 5. Click ActionButton + wait_until property_equals (exact, float tolerance, and timeout -32020).
+    let click_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_click",
+        json!({ "node_path": "%ActionButton" }),
+    )
+    .await;
+    assert!(!click_out.is_error, "godot_click failed: {click_out:?}");
+
+    let wait_text_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_wait_until",
+        json!({
+            "condition": "property_equals",
+            "node_path": "/root/Main/MainLayout/StatusLabel",
+            "property": "text",
+            "value": "Count: 1"
+        }),
+    )
+    .await;
+    assert!(
+        !wait_text_out.is_error,
+        "godot_wait_until property_equals text failed: {wait_text_out:?}"
+    );
+    let wait_text_val = parse_tool_json(&wait_text_out);
+    assert_eq!(wait_text_val["satisfied"], true);
+    assert_eq!(wait_text_val["evidence_class"], "observed");
+
+    let wait_alpha_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_wait_until",
+        json!({
+            "condition": "property_equals",
+            "node_path": "/root/Main/MainLayout/StatusLabel",
+            "property": "modulate.a",
+            "value": 1.0,
+            "tolerance": 0.01
+        }),
+    )
+    .await;
+    assert!(
+        !wait_alpha_out.is_error,
+        "godot_wait_until property_equals modulate.a failed: {wait_alpha_out:?}"
+    );
+
+    let wait_timeout_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_wait_until",
+        json!({
+            "condition": "property_equals",
+            "node_path": "/root/Main/MainLayout/StatusLabel",
+            "property": "text",
+            "value": "Never",
+            "timeout_ms": 400
+        }),
+    )
+    .await;
+    assert!(
+        wait_timeout_out.is_error,
+        "property_equals with impossible value must timeout"
+    );
+    let wait_err = parse_tool_json(&wait_timeout_out);
+    assert_eq!(wait_err["error"], "bridge_rpc_error");
+    assert_eq!(wait_err["rpc_code"], -32020);
+
+    // Session must remain alive, unmutated, and free of bridge script warnings/errors.
+    let sessions = manager.list_sessions().await;
+    assert_eq!(sessions.len(), 1);
+    assert!(
+        !sessions[0].session_mutated,
+        "hover, get_ui_tree, click, and wait_until must not set session_mutated"
+    );
+    let logs_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_logs",
+        json!({ "level": "warnings" }),
+    )
+    .await;
+    assert!(!logs_out.is_error, "godot_get_logs failed: {logs_out:?}");
+    let logs_val = parse_tool_json(&logs_out);
+    if let Some(entries) = logs_val["entries"].as_array() {
+        for entry in entries {
+            let text = entry["text"].as_str().unwrap_or("");
+            assert!(
+                !text.contains("mcp_bridge.gd") && !text.contains("main.gd"),
+                "unexpected Godot warning/error from bridge or fixture script: {text}"
+            );
+        }
+    }
+    let check_tree_out =
+        godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_get_ui_tree", json!({})).await;
+    assert!(
+        !check_tree_out.is_error,
+        "session must remain responsive after property_equals timeout: {check_tree_out:?}"
     );
 
     let stop_out =

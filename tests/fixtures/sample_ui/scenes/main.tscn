@@ -31,6 +31,7 @@ text = "Increment"
 [node name="DisabledButton" type="Button" parent="MainLayout"]
 layout_mode = 2
 disabled = true
+tooltip_text = "Locked by test policy"
 text = "Disabled"
 
 [node name="DuplicateRow" type="HBoxContainer" parent="MainLayout"]
