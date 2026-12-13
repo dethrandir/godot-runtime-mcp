@@ -9,10 +9,11 @@ use base64::Engine;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-const EXPECTED_TOOLS: [&str; 17] = [
+const EXPECTED_TOOLS: [&str; 18] = [
     "godot_launch",
     "godot_list_sessions",
     "godot_reload",
+    "godot_resize",
     "godot_stop",
     "godot_get_ui_tree",
     "godot_audit_layout",
@@ -180,7 +181,7 @@ fn assert_pid_dead(pid: u32) {
 }
 
 #[test]
-fn test_mcp_initialize_and_list_all_17_tools() {
+fn test_mcp_initialize_and_list_all_18_tools() {
     let mut client = McpTestClient::spawn();
 
     client.send_json(&json!({
@@ -880,6 +881,130 @@ async fn test_mcp_hover_ui_tree_filters_and_property_equals() {
         "session must remain responsive after property_equals timeout: {check_tree_out:?}"
     );
 
+    let stop_out =
+        godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_stop", json!({ "all": true })).await;
+    assert!(!stop_out.is_error, "godot_stop failed: {stop_out:?}");
+    assert!(manager.list_sessions().await.is_empty());
+}
+
+#[tokio::test]
+async fn test_mcp_resize_updates_session_and_screenshot_dimensions() {
+    if !has_godot_available() {
+        eprintln!("skipping live resize test: no Godot 4 executable found");
+        return;
+    }
+    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
+        eprintln!("skipping live resize test: neither weston nor Xvfb found in PATH");
+        return;
+    }
+
+    let manager = godot_runtime_mcp::session::SessionManager::new(None);
+    let launch_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_launch",
+        json!({
+            "project_path": fixture_project_path(),
+            "auto_import": true,
+            "resolution": "1280x720",
+            "launch_timeout_ms": 30000
+        }),
+    )
+    .await;
+    assert!(!launch_out.is_error, "launch failed: {launch_out:?}");
+
+    // 2. Resize via resolution string "800x600".
+    let resize_800_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_resize",
+        json!({ "resolution": "800x600" }),
+    )
+    .await;
+    assert!(
+        !resize_800_out.is_error,
+        "godot_resize 800x600 failed: {resize_800_out:?}"
+    );
+    let resize_800_val = parse_tool_json(&resize_800_out);
+    assert_eq!(resize_800_val["requested_size"], json!([800, 600]));
+    assert_eq!(resize_800_val["window_size"], json!([800, 600]));
+    assert_eq!(resize_800_val["evidence_class"], "observed");
+
+    // 3. Verify godot_list_sessions reflects the resized window_size, resolution, and session_mutated == false.
+    let list_out =
+        godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_list_sessions", json!({})).await;
+    assert!(
+        !list_out.is_error,
+        "godot_list_sessions failed: {list_out:?}"
+    );
+    let list_val = parse_tool_json(&list_out);
+    let sessions = list_val["sessions"].as_array().expect("sessions array");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["window_size"], json!([800, 600]));
+    assert_eq!(sessions[0]["resolution"], "800x600");
+    assert_eq!(sessions[0]["session_mutated"], false);
+
+    // 4. Screenshot reflects 800x600.
+    let shot_800_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_screenshot",
+        json!({ "inline_image": false }),
+    )
+    .await;
+    assert!(
+        !shot_800_out.is_error,
+        "godot_screenshot 800x600 failed: {shot_800_out:?}"
+    );
+    let shot_800_val = parse_tool_json(&shot_800_out);
+    assert_eq!(shot_800_val["image_size"], json!([800, 600]));
+
+    // 5. Resize back to 1280x720 via explicit width & height.
+    let resize_1280_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_resize",
+        json!({ "width": 1280, "height": 720 }),
+    )
+    .await;
+    assert!(
+        !resize_1280_out.is_error,
+        "godot_resize 1280x720 failed: {resize_1280_out:?}"
+    );
+    let resize_1280_val = parse_tool_json(&resize_1280_out);
+    assert_eq!(resize_1280_val["requested_size"], json!([1280, 720]));
+    assert_eq!(resize_1280_val["window_size"], json!([1280, 720]));
+    assert_eq!(resize_1280_val["evidence_class"], "observed");
+
+    let shot_1280_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_screenshot",
+        json!({ "inline_image": false }),
+    )
+    .await;
+    assert!(
+        !shot_1280_out.is_error,
+        "godot_screenshot 1280x720 failed: {shot_1280_out:?}"
+    );
+    let shot_1280_val = parse_tool_json(&shot_1280_out);
+    assert_eq!(shot_1280_val["image_size"], json!([1280, 720]));
+
+    // Verify no bridge or fixture script warnings/errors were logged.
+    let logs_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_logs",
+        json!({ "level": "warnings" }),
+    )
+    .await;
+    assert!(!logs_out.is_error, "godot_get_logs failed: {logs_out:?}");
+    let logs_val = parse_tool_json(&logs_out);
+    if let Some(entries) = logs_val["entries"].as_array() {
+        for entry in entries {
+            let text = entry["text"].as_str().unwrap_or("");
+            assert!(
+                !text.contains("mcp_bridge.gd") && !text.contains("main.gd"),
+                "unexpected Godot warning/error from bridge or fixture script: {text}"
+            );
+        }
+    }
+
+    // 6. Stop session cleanly.
     let stop_out =
         godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_stop", json!({ "all": true })).await;
     assert!(!stop_out.is_error, "godot_stop failed: {stop_out:?}");

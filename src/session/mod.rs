@@ -621,6 +621,68 @@ impl SessionManager {
         }
     }
 
+    pub async fn resize(
+        &self,
+        session_id: Option<&str>,
+        width: u32,
+        height: u32,
+        settle_frames: u32,
+    ) -> Result<Value> {
+        let (id, arc) = self.resolve_session_handle(session_id)?;
+        let mut guard = arc.lock().await;
+        let session = &mut *guard;
+
+        if let Some(status) = session
+            .godot_child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
+        {
+            session.drain_log_tasks().await;
+            let diag =
+                session.format_crash_diagnostics(&format!("Godot exited unexpectedly ({status})"));
+            let _ = session.backend.stop().await;
+            drop(guard);
+            self.remove_session_if_same(&id, &arc);
+            return Err(McpError::ProcessCrashed(diag));
+        }
+
+        let params = json!({
+            "width": width,
+            "height": height,
+            "settle_frames": settle_frames,
+        });
+
+        let mut res = match session
+            .client
+            .call("resize", params, session.command_timeout)
+            .await
+        {
+            Ok(v) => v,
+            Err(err @ McpError::BridgeRpc { .. }) => return Err(err),
+            Err(err) => {
+                if let Some(crash_err) = check_or_handle_mid_session_failure(session, err).await {
+                    drop(guard);
+                    self.remove_session_if_same(&id, &arc);
+                    return Err(crash_err);
+                }
+                unreachable!();
+            }
+        };
+
+        if let Some([actual_w, actual_h]) = parse_u32_pair(res.get("window_size")) {
+            session.hello.window_size = [actual_w, actual_h];
+            session.resolution = Resolution {
+                width: actual_w,
+                height: actual_h,
+            };
+        }
+        if let Some([w, h]) = parse_u32_pair(res.get("viewport_size")) {
+            session.hello.viewport_size = [w, h];
+        }
+        attach_evidence_class("resize", false, &mut res);
+        Ok(res)
+    }
+
     pub async fn stop(&self, session_id: Option<&str>, all: bool) -> Result<StopResult> {
         let targets = if all {
             self.drain_all_handles()

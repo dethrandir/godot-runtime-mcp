@@ -230,6 +230,8 @@ func _dispatch(req: Dictionary) -> void:
 			outcome = await _handle_call(params)
 		"reload_scene":
 			outcome = await _handle_reload_scene(params)
+		"resize":
+			outcome = await _handle_resize(params)
 		"quit":
 			_send_result(req_id, {"ok": true})
 			_busy = false
@@ -2058,6 +2060,38 @@ func _handle_reload_scene(params: Dictionary) -> Dictionary:
 		"scene": _current_scene_path,
 		"viewport_size": _get_viewport_size(),
 		"window_size": _get_window_size(),
+	})
+
+
+func _handle_resize(params: Dictionary) -> Dictionary:
+	var raw_w: Variant = params.get("width", null)
+	var raw_h: Variant = params.get("height", null)
+	if not (raw_w is int or raw_w is float) or not (raw_h is int or raw_h is float):
+		return _err(ERR_INVALID_PARAMS, "width and height must be integers")
+
+	var w_num: float = float(raw_w)
+	var h_num: float = float(raw_h)
+	if not is_finite(w_num) or not is_finite(h_num) or w_num != floor(w_num) or h_num != floor(h_num):
+		return _err(ERR_INVALID_PARAMS, "width and height must be integers")
+
+	var w: int = int(w_num)
+	var h: int = int(h_num)
+	if w < 64 or w > 7680 or h < 64 or h > 4320:
+		return _err(ERR_INVALID_PARAMS, "width must be in 64..=7680 and height in 64..=4320")
+
+	var settle_frames: int = maxi(0, int(params.get("settle_frames", 2)))
+	var target := Vector2i(w, h)
+	DisplayServer.window_set_size(target)
+	root.size = target
+
+	for _i in range(settle_frames):
+		await process_frame
+	await RenderingServer.frame_post_draw
+
+	return _ok({
+		"requested_size": [w, h],
+		"window_size": _get_window_size(),
+		"viewport_size": _get_viewport_size(),
 	})
 
 

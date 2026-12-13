@@ -25,6 +25,10 @@ const MAX_HOVER_DWELL_MS: i64 = 5_000;
 const DEFAULT_HOVER_SETTLE_FRAMES: i64 = 2;
 const HOVER_RPC_BUFFER_MS: u64 = 10_000;
 const DEFAULT_PROPERTY_TOLERANCE: f64 = 0.0001;
+const MIN_RESIZE_DIM: u32 = 64;
+const MAX_RESIZE_WIDTH: u32 = 7680;
+const MAX_RESIZE_HEIGHT: u32 = 4320;
+const DEFAULT_RESIZE_SETTLE_FRAMES: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallOutput {
@@ -177,6 +181,40 @@ pub fn tool_definitions() -> Vec<Value> {
                     "hard_restart": {
                         "type": "boolean",
                         "description": "Restart the Godot process on the warm virtual display and reset session_mutated (default false)."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "godot_resize",
+            "description": "Resize the active Godot session window and root viewport live without restarting.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Target session ID (optional when only one session is active)."
+                    },
+                    "resolution": {
+                        "type": "string",
+                        "description": "Target window resolution in WxH format (e.g. \"800x600\")."
+                    },
+                    "width": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 7680,
+                        "description": "Target window width in pixels (must be paired with height)."
+                    },
+                    "height": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 4320,
+                        "description": "Target window height in pixels (must be paired with width)."
+                    },
+                    "settle_frames": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Process frames to wait after resizing before reading sizes (default 2)."
                     }
                 }
             }
@@ -639,6 +677,7 @@ pub(crate) async fn dispatch_tool_with_config(
         "godot_launch" => handle_launch(manager, config, map).await,
         "godot_list_sessions" => handle_list_sessions(manager).await,
         "godot_reload" => handle_reload(manager, map).await,
+        "godot_resize" => handle_resize(manager, map).await,
         "godot_stop" => handle_stop(manager, map).await,
         "godot_get_ui_tree" => handle_get_ui_tree(manager, map).await,
         "godot_audit_layout" => handle_audit_layout(manager, map).await,
@@ -771,6 +810,114 @@ async fn handle_reload(manager: &SessionManager, map: Map<String, Value>) -> Too
         .await
     {
         Ok(info) => session_info_output(&info),
+        Err(err) => ToolCallOutput::from_mcp_error(&err),
+    }
+}
+
+fn validate_resize_dimensions(
+    width: u32,
+    height: u32,
+) -> std::result::Result<(u32, u32), ToolCallOutput> {
+    if !(MIN_RESIZE_DIM..=MAX_RESIZE_WIDTH).contains(&width) {
+        return Err(ToolCallOutput::invalid_params(format!(
+            "width must be between {MIN_RESIZE_DIM} and {MAX_RESIZE_WIDTH}, got {width}"
+        )));
+    }
+    if !(MIN_RESIZE_DIM..=MAX_RESIZE_HEIGHT).contains(&height) {
+        return Err(ToolCallOutput::invalid_params(format!(
+            "height must be between {MIN_RESIZE_DIM} and {MAX_RESIZE_HEIGHT}, got {height}"
+        )));
+    }
+    Ok((width, height))
+}
+
+async fn handle_resize(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let resolution = match optional_non_empty_str(&map, "resolution") {
+        Ok(Some(raw)) => match Resolution::parse(&raw) {
+            Ok(r) => Some(r),
+            Err(err) => return ToolCallOutput::invalid_params(err.to_string()),
+        },
+        Ok(None) => None,
+        Err(out) => return out,
+    };
+    let width = match optional_i64(&map, "width") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let height = match optional_i64(&map, "height") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let settle_frames = match optional_i64(&map, "settle_frames") {
+        Ok(Some(v)) if v < 0 => {
+            return ToolCallOutput::invalid_params("settle_frames must be >= 0");
+        }
+        Ok(Some(v)) => match u32::try_from(v) {
+            Ok(n) => n,
+            Err(_) => return ToolCallOutput::invalid_params("settle_frames exceeds u32 range"),
+        },
+        Ok(None) => DEFAULT_RESIZE_SETTLE_FRAMES,
+        Err(out) => return out,
+    };
+
+    let numeric_pair = match (width, height) {
+        (Some(w), Some(h)) => {
+            let Ok(w_u32) = u32::try_from(w) else {
+                return ToolCallOutput::invalid_params(format!(
+                    "width must be between {MIN_RESIZE_DIM} and {MAX_RESIZE_WIDTH}, got {w}"
+                ));
+            };
+            let Ok(h_u32) = u32::try_from(h) else {
+                return ToolCallOutput::invalid_params(format!(
+                    "height must be between {MIN_RESIZE_DIM} and {MAX_RESIZE_HEIGHT}, got {h}"
+                ));
+            };
+            match validate_resize_dimensions(w_u32, h_u32) {
+                Ok(pair) => Some(pair),
+                Err(out) => return out,
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return ToolCallOutput::invalid_params(
+                "both width and height are required when specifying numeric dimensions",
+            );
+        }
+        (None, None) => None,
+    };
+
+    let (target_w, target_h) = match (resolution, numeric_pair) {
+        (Some(res), Some((w, h))) => {
+            if let Err(out) = validate_resize_dimensions(res.width, res.height) {
+                return out;
+            }
+            if res.width != w || res.height != h {
+                return ToolCallOutput::invalid_params(format!(
+                    "ambiguous resize arguments: resolution '{res}' does not match width={w}, height={h}"
+                ));
+            }
+            (w, h)
+        }
+        (Some(res), None) => match validate_resize_dimensions(res.width, res.height) {
+            Ok(pair) => pair,
+            Err(out) => return out,
+        },
+        (None, Some(pair)) => pair,
+        (None, None) => {
+            return ToolCallOutput::invalid_params(
+                "either resolution or both width and height are required",
+            );
+        }
+    };
+
+    match manager
+        .resize(session_id.as_deref(), target_w, target_h, settle_frames)
+        .await
+    {
+        Ok(val) => ToolCallOutput::ok_json(val),
         Err(err) => ToolCallOutput::from_mcp_error(&err),
     }
 }
@@ -1567,14 +1714,15 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn test_tool_definitions_contain_all_17_tools_with_schemas() {
+    fn test_tool_definitions_contain_all_18_tools_with_schemas() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 17);
+        assert_eq!(defs.len(), 18);
 
         let expected: BTreeSet<&str> = [
             "godot_launch",
             "godot_list_sessions",
             "godot_reload",
+            "godot_resize",
             "godot_stop",
             "godot_get_ui_tree",
             "godot_audit_layout",
@@ -1687,6 +1835,30 @@ mod tests {
             let err: Value =
                 serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap();
             assert_eq!(err["error"], "invalid_params");
+        }
+
+        for bad_resize in [
+            json!({}),
+            json!({ "width": 800 }),
+            json!({ "height": 600 }),
+            json!({ "width": 32, "height": 600 }),
+            json!({ "width": 9000, "height": 600 }),
+            json!({ "width": 800, "height": 32 }),
+            json!({ "width": 800, "height": 5000 }),
+            json!({ "resolution": "32x600" }),
+            json!({ "resolution": "9000x5000" }),
+            json!({ "resolution": "bad" }),
+            json!({ "resolution": "800x600", "settle_frames": -1 }),
+            json!({ "resolution": "800x600", "width": 1280, "height": 720 }),
+        ] {
+            let out = dispatch_tool(&manager, "godot_resize", bad_resize.clone()).await;
+            assert!(out.is_error, "expected invalid_params for {bad_resize}");
+            let err: Value =
+                serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                err["error"], "invalid_params",
+                "expected invalid_params error code for {bad_resize}, got {err}"
+            );
         }
     }
 
