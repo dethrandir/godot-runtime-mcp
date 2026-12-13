@@ -238,6 +238,8 @@ func _dispatch(req: Dictionary) -> void:
 			outcome = await _handle_resize(params)
 		"get_metrics":
 			outcome = await _handle_get_metrics(params)
+		"record_frames":
+			outcome = await _handle_record_frames(params)
 		"quit":
 			_send_result(req_id, {"ok": true})
 			_busy = false
@@ -2620,6 +2622,99 @@ func _handle_get_metrics(params: Dictionary) -> Dictionary:
 		"objects_avg": snappedf(objects_sum / float(n), 0.01),
 		"video_mem_bytes": video_mem_bytes,
 		"static_mem_bytes": static_mem_bytes,
+	})
+
+
+func _handle_record_frames(params: Dictionary) -> Dictionary:
+	var raw_path: String = str(params.get("raw_path", "")).strip_edges()
+	if raw_path.is_empty():
+		return _err(ERR_INVALID_PARAMS, "raw_path is required")
+
+	var raw_frame_count: Variant = params.get("frame_count", null)
+	if raw_frame_count == null or not (raw_frame_count is int or raw_frame_count is float):
+		return _err(ERR_INVALID_PARAMS, "frame_count must be an integer in 2..=600")
+	var fc_num: float = float(raw_frame_count)
+	if not is_finite(fc_num) or fc_num != floor(fc_num):
+		return _err(ERR_INVALID_PARAMS, "frame_count must be an integer in 2..=600")
+	var frame_count: int = int(fc_num)
+	if frame_count < 2 or frame_count > 600:
+		return _err(ERR_INVALID_PARAMS, "frame_count must be in 2..=600")
+
+	var raw_fps: Variant = params.get("target_fps", 24)
+	if raw_fps == null:
+		raw_fps = 24
+	if not (raw_fps is int or raw_fps is float):
+		return _err(ERR_INVALID_PARAMS, "target_fps must be an integer in 1..=60")
+	var fps_num: float = float(raw_fps)
+	if not is_finite(fps_num) or fps_num != floor(fps_num):
+		return _err(ERR_INVALID_PARAMS, "target_fps must be an integer in 1..=60")
+	var target_fps: int = int(fps_num)
+	if target_fps < 1 or target_fps > 60:
+		return _err(ERR_INVALID_PARAMS, "target_fps must be in 1..=60")
+
+	var base_dir: String = raw_path.get_base_dir()
+	if not base_dir.is_empty():
+		DirAccess.make_dir_recursive_absolute(base_dir)
+	var file: FileAccess = FileAccess.open(raw_path, FileAccess.WRITE)
+	if file == null:
+		var open_err: Error = FileAccess.get_open_error()
+		return _err(ERR_SAVE_FAILED, "Failed to open raw recording file '%s' (error %d)" % [raw_path, open_err])
+
+	var min_interval_usec: int = int(round(1_000_000.0 / float(target_fps)))
+	var start_us: int = Time.get_ticks_usec()
+	var next_target_us: int = start_us
+	var width: int = 0
+	var height: int = 0
+	var frames_captured: int = 0
+
+	for i in range(frame_count):
+		if i > 0:
+			await process_frame
+			while Time.get_ticks_usec() < next_target_us:
+				await process_frame
+		await RenderingServer.frame_post_draw
+
+		var now_us: int = Time.get_ticks_usec()
+		if i == 0:
+			next_target_us = now_us + min_interval_usec
+		else:
+			next_target_us = maxi(next_target_us + min_interval_usec, now_us)
+
+		var tex: ViewportTexture = root.get_texture()
+		if tex == null:
+			file.close()
+			return _err(ERR_CAPTURE_FAILED, "root viewport texture is null")
+		var img: Image = tex.get_image()
+		if img == null or img.is_empty():
+			file.close()
+			return _err(ERR_CAPTURE_FAILED, "failed to read image from root viewport texture")
+
+		if i == 0:
+			width = img.get_width()
+			height = img.get_height()
+		elif img.get_width() != width or img.get_height() != height:
+			img.resize(width, height)
+
+		img.convert(Image.FORMAT_RGB8)
+		file.store_buffer(img.get_data())
+		var write_err: Error = file.get_error()
+		if write_err != OK:
+			file.close()
+			return _err(ERR_SAVE_FAILED, "Failed writing frame %d to '%s' (error %d)" % [i, raw_path, write_err])
+		frames_captured += 1
+
+	file.close()
+	var end_us: int = Time.get_ticks_usec()
+	var elapsed_ms: float = snappedf(float(maxi(1, end_us - start_us)) / 1000.0, 0.01)
+	var actual_fps: float = snappedf(float(frames_captured) / maxf(float(elapsed_ms) / 1000.0, 0.001), 0.01)
+
+	return _ok({
+		"raw_path": raw_path,
+		"width": width,
+		"height": height,
+		"frames_captured": frames_captured,
+		"actual_fps": actual_fps,
+		"elapsed_ms": elapsed_ms,
 	})
 
 

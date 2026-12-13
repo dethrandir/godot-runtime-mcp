@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 use crate::config::{AppConfig, RendererMode, Resolution};
 use crate::error::McpError;
 use crate::session::{LaunchOptions, SessionInfo, SessionManager};
+use crate::video::{encode_raw_rgb_video, VideoFormat};
 
 static SHOT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -37,6 +38,15 @@ const DEFAULT_INSPECT_PITCH_DEG: f64 = 25.0;
 const DEFAULT_INSPECT_FOV: f64 = 50.0;
 const DEFAULT_INSPECT_NEAR: f64 = 0.05;
 const DEFAULT_INSPECT_FAR: f64 = 4000.0;
+const DEFAULT_VIDEO_DURATION_MS: i64 = 2_000;
+const MIN_VIDEO_DURATION_MS: i64 = 100;
+const MAX_VIDEO_DURATION_MS: i64 = 30_000;
+const MIN_VIDEO_FRAMES: i64 = 2;
+const MAX_VIDEO_FRAMES: i64 = 600;
+const DEFAULT_VIDEO_FPS: i64 = 24;
+const MIN_VIDEO_FPS: i64 = 1;
+const MAX_VIDEO_FPS: i64 = 60;
+const VIDEO_RPC_BUFFER_MS: u64 = 20_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCallOutput {
@@ -439,6 +449,43 @@ pub fn tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "godot_record_video",
+            "description": "Record a motion clip (MP4 or WebM) from the running Godot viewport using FFmpeg.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "duration_ms": {
+                        "type": "integer",
+                        "minimum": 100,
+                        "maximum": 30000,
+                        "description": "Clip duration in milliseconds (100..=30000; ignored if frames is provided, default 2000)."
+                    },
+                    "frames": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "maximum": 600,
+                        "description": "Explicit frame count to capture (2..=600; overrides duration_ms)."
+                    },
+                    "fps": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 60,
+                        "description": "Target capture and playback frame rate (1..=60, default 24)."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["mp4", "webm"],
+                        "description": "Output video format (\"mp4\" or \"webm\", default \"mp4\")."
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Optional output video path; defaults to a unique file inside the session artifacts_dir."
+                    }
+                }
+            }
+        }),
+        json!({
             "name": "godot_get_logs",
             "description": "Read incremental stdout/stderr logs from a running Godot session using sequence cursors.",
             "inputSchema": {
@@ -812,6 +859,7 @@ pub(crate) async fn dispatch_tool_with_config(
         "godot_audit_layout" => handle_audit_layout(manager, map).await,
         "godot_screenshot" => handle_screenshot(manager, map).await,
         "godot_inspect_3d" => handle_inspect_3d(manager, map).await,
+        "godot_record_video" => handle_record_video(manager, map).await,
         "godot_get_logs" => handle_get_logs(manager, map).await,
         "godot_get_metrics" => handle_get_metrics(manager, map).await,
         "godot_click" => handle_click(manager, map).await,
@@ -1232,11 +1280,12 @@ async fn handle_audit_layout(manager: &SessionManager, map: Map<String, Value>) 
     .await
 }
 
-async fn resolve_png_output_path(
-    manager: &SessionManager,
-    session_id: Option<&str>,
+fn resolve_requested_or_seq_path(
     requested_output: Option<String>,
+    artifacts_dir: &std::path::Path,
     prefix: &str,
+    seq: u64,
+    ext: &str,
 ) -> std::result::Result<PathBuf, ToolCallOutput> {
     match requested_output {
         Some(raw) => {
@@ -1249,13 +1298,27 @@ async fn resolve_png_output_path(
                     .map_err(|e| ToolCallOutput::from_mcp_error(&McpError::Io(e)))
             }
         }
+        None => Ok(artifacts_dir.join(format!("{prefix}-{seq}.{ext}"))),
+    }
+}
+
+async fn resolve_png_output_path(
+    manager: &SessionManager,
+    session_id: Option<&str>,
+    requested_output: Option<String>,
+    prefix: &str,
+) -> std::result::Result<PathBuf, ToolCallOutput> {
+    match requested_output {
+        Some(raw) => {
+            resolve_requested_or_seq_path(Some(raw), std::path::Path::new(""), prefix, 0, "png")
+        }
         None => {
             let artifacts_dir = manager
                 .session_artifacts_dir(session_id)
                 .await
                 .map_err(|err| ToolCallOutput::from_mcp_error(&err))?;
             let seq = SHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
-            Ok(artifacts_dir.join(format!("{prefix}-{seq}.png")))
+            resolve_requested_or_seq_path(None, &artifacts_dir, prefix, seq, "png")
         }
     }
 }
@@ -1487,6 +1550,163 @@ async fn handle_inspect_3d(manager: &SessionManager, map: Map<String, Value>) ->
         inline_image,
     )
     .await
+}
+
+async fn handle_record_video(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
+    let session_id = match optional_non_empty_str(&map, "session_id") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let duration_ms = match optional_i64(&map, "duration_ms") {
+        Ok(Some(d)) if !(MIN_VIDEO_DURATION_MS..=MAX_VIDEO_DURATION_MS).contains(&d) => {
+            return ToolCallOutput::invalid_params(format!(
+                "duration_ms must be between {MIN_VIDEO_DURATION_MS} and {MAX_VIDEO_DURATION_MS}"
+            ));
+        }
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let frames_arg = match optional_i64(&map, "frames") {
+        Ok(Some(f)) if !(MIN_VIDEO_FRAMES..=MAX_VIDEO_FRAMES).contains(&f) => {
+            return ToolCallOutput::invalid_params(format!(
+                "frames must be between {MIN_VIDEO_FRAMES} and {MAX_VIDEO_FRAMES}"
+            ));
+        }
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+    let fps = match optional_i64(&map, "fps") {
+        Ok(Some(v)) if !(MIN_VIDEO_FPS..=MAX_VIDEO_FPS).contains(&v) => {
+            return ToolCallOutput::invalid_params(format!(
+                "fps must be between {MIN_VIDEO_FPS} and {MAX_VIDEO_FPS}"
+            ));
+        }
+        Ok(Some(v)) => v,
+        Ok(None) => DEFAULT_VIDEO_FPS,
+        Err(out) => return out,
+    };
+    let format = match map.get("format") {
+        None | Some(Value::Null) => VideoFormat::Mp4,
+        Some(Value::String(s)) => match VideoFormat::parse(s) {
+            Ok(fmt) => fmt,
+            Err(err) => return ToolCallOutput::invalid_params(err.to_string()),
+        },
+        Some(_) => return ToolCallOutput::invalid_params("format must be a string"),
+    };
+    let requested_output = match optional_non_empty_str(&map, "output_path") {
+        Ok(v) => v,
+        Err(out) => return out,
+    };
+
+    let frame_count: u64 = match frames_arg {
+        Some(f) => f as u64,
+        None => {
+            let dur = duration_ms.unwrap_or(DEFAULT_VIDEO_DURATION_MS);
+            ((dur as f64 / 1000.0) * fps as f64)
+                .round()
+                .clamp(MIN_VIDEO_FRAMES as f64, MAX_VIDEO_FRAMES as f64) as u64
+        }
+    };
+
+    let artifacts_dir = match manager.session_artifacts_dir(session_id.as_deref()).await {
+        Ok(dir) => dir,
+        Err(err) => return ToolCallOutput::from_mcp_error(&err),
+    };
+    let seq = SHOT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let raw_path = artifacts_dir.join(format!("rec-{seq}.rgb"));
+    let output_path = match resolve_requested_or_seq_path(
+        requested_output,
+        &artifacts_dir,
+        "clip",
+        seq,
+        format.extension(),
+    ) {
+        Ok(p) => p,
+        Err(out) => return out,
+    };
+
+    let rpc_timeout = Duration::from_millis(
+        ((frame_count * 1000 / (fps as u64).max(1)) + VIDEO_RPC_BUFFER_MS).max(VIDEO_RPC_BUFFER_MS),
+    );
+    let params = json!({
+        "raw_path": raw_path.to_string_lossy(),
+        "frame_count": frame_count,
+        "target_fps": fps,
+    });
+
+    let (result, session_mutated) = match manager
+        .call_bridge_with_timeout(
+            session_id.as_deref(),
+            "record_frames",
+            params,
+            false,
+            Some(rpc_timeout),
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&raw_path).await;
+            return ToolCallOutput::from_mcp_error(&err);
+        }
+    };
+
+    let width = result
+        .get("width")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let height = result
+        .get("height")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    if width == 0 || height == 0 {
+        let _ = tokio::fs::remove_file(&raw_path).await;
+        return ToolCallOutput::from_mcp_error(&McpError::Config(format!(
+            "bridge returned invalid recorded video dimensions: {width}x{height}"
+        )));
+    }
+
+    let frames_captured = result
+        .get("frames_captured")
+        .and_then(Value::as_u64)
+        .unwrap_or(frame_count);
+    let actual_fps = result
+        .get("actual_fps")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let elapsed_ms = result
+        .get("elapsed_ms")
+        .cloned()
+        .unwrap_or_else(|| json!(0));
+
+    let bytes = match encode_raw_rgb_video(
+        &raw_path,
+        width,
+        height,
+        fps as f64,
+        &output_path,
+        format,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(err) => return ToolCallOutput::from_mcp_error(&err),
+    };
+
+    ToolCallOutput::ok_json(json!({
+        "path": output_path.to_string_lossy(),
+        "format": format.as_str(),
+        "resolution": [width, height],
+        "frames_captured": frames_captured,
+        "target_fps": fps,
+        "actual_fps": actual_fps,
+        "elapsed_ms": elapsed_ms,
+        "bytes": bytes,
+        "session_mutated": session_mutated,
+        "evidence_class": "observed",
+    }))
 }
 
 async fn handle_get_logs(manager: &SessionManager, map: Map<String, Value>) -> ToolCallOutput {
@@ -2151,9 +2371,9 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn test_tool_definitions_contain_all_21_tools_with_schemas() {
+    fn test_tool_definitions_contain_all_22_tools_with_schemas() {
         let defs = tool_definitions();
-        assert_eq!(defs.len(), 21);
+        assert_eq!(defs.len(), 22);
 
         let expected: BTreeSet<&str> = [
             "godot_launch",
@@ -2166,6 +2386,7 @@ mod tests {
             "godot_audit_layout",
             "godot_screenshot",
             "godot_inspect_3d",
+            "godot_record_video",
             "godot_get_logs",
             "godot_get_metrics",
             "godot_click",
@@ -2351,6 +2572,25 @@ mod tests {
             assert_eq!(
                 err["error"], "invalid_params",
                 "expected invalid_params error code for {bad_inspect}, got {err}"
+            );
+        }
+
+        for bad_video in [
+            json!({ "duration_ms": 50 }),
+            json!({ "duration_ms": 30_001 }),
+            json!({ "frames": 1 }),
+            json!({ "frames": 601 }),
+            json!({ "fps": 0 }),
+            json!({ "fps": 61 }),
+            json!({ "format": "avi" }),
+        ] {
+            let out = dispatch_tool(&manager, "godot_record_video", bad_video.clone()).await;
+            assert!(out.is_error, "expected invalid_params for {bad_video}");
+            let err: Value =
+                serde_json::from_str(out.content[0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                err["error"], "invalid_params",
+                "expected invalid_params error code for {bad_video}, got {err}"
             );
         }
     }

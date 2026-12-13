@@ -9,7 +9,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-const EXPECTED_TOOLS: [&str; 21] = [
+const EXPECTED_TOOLS: [&str; 22] = [
     "godot_launch",
     "godot_list_sessions",
     "godot_reload",
@@ -20,6 +20,7 @@ const EXPECTED_TOOLS: [&str; 21] = [
     "godot_audit_layout",
     "godot_screenshot",
     "godot_inspect_3d",
+    "godot_record_video",
     "godot_get_logs",
     "godot_get_metrics",
     "godot_click",
@@ -184,7 +185,7 @@ fn assert_pid_dead(pid: u32) {
 }
 
 #[test]
-fn test_mcp_initialize_and_list_all_21_tools() {
+fn test_mcp_initialize_and_list_all_22_tools() {
     let mut client = McpTestClient::spawn();
 
     client.send_json(&json!({
@@ -1337,6 +1338,116 @@ async fn test_mcp_scene_tree_and_inspect_3d_restores_camera_and_ui() {
     );
 
     // Verify no bridge or fixture warnings/errors were logged.
+    let logs_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_get_logs",
+        json!({ "level": "warnings" }),
+    )
+    .await;
+    assert!(!logs_out.is_error, "godot_get_logs failed: {logs_out:?}");
+    let logs_val = parse_tool_json(&logs_out);
+    if let Some(entries) = logs_val["entries"].as_array() {
+        for entry in entries {
+            let text = entry["text"].as_str().unwrap_or("");
+            assert!(
+                !text.contains("mcp_bridge.gd"),
+                "unexpected Godot warning/error from bridge: {text}"
+            );
+        }
+    }
+
+    let stop_out =
+        godot_runtime_mcp::mcp::dispatch_tool(&manager, "godot_stop", json!({ "all": true })).await;
+    assert!(!stop_out.is_error, "godot_stop failed: {stop_out:?}");
+    assert!(manager.list_sessions().await.is_empty());
+}
+
+#[tokio::test]
+async fn test_mcp_record_video_creates_playable_mp4_and_cleans_raw() {
+    if !has_godot_available() {
+        eprintln!("skipping live record_video test: no Godot 4 executable found");
+        return;
+    }
+    if !binary_in_path("ffmpeg") {
+        eprintln!("skipping live record_video test: ffmpeg not found in PATH");
+        return;
+    }
+    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
+        eprintln!("skipping live record_video test: neither weston nor Xvfb found in PATH");
+        return;
+    }
+
+    let manager = godot_runtime_mcp::session::SessionManager::new(None);
+    let launch_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_launch",
+        json!({
+            "project_path": fixture_project_path(),
+            "auto_import": true,
+            "resolution": "1280x720",
+            "launch_timeout_ms": 30000
+        }),
+    )
+    .await;
+    assert!(!launch_out.is_error, "launch failed: {launch_out:?}");
+
+    let artifacts_dir = manager
+        .session_artifacts_dir(None)
+        .await
+        .expect("session artifacts_dir");
+
+    let rec_out = godot_runtime_mcp::mcp::dispatch_tool(
+        &manager,
+        "godot_record_video",
+        json!({
+            "frames": 10,
+            "fps": 15,
+            "format": "mp4"
+        }),
+    )
+    .await;
+    assert!(!rec_out.is_error, "godot_record_video failed: {rec_out:?}");
+    let rec_val = parse_tool_json(&rec_out);
+    assert_eq!(rec_val["format"], "mp4");
+    assert_eq!(rec_val["resolution"], json!([1280, 720]));
+    assert_eq!(rec_val["frames_captured"], 10);
+    assert_eq!(rec_val["target_fps"], 15);
+    assert!(
+        rec_val["actual_fps"].as_f64().unwrap_or(0.0) > 0.0,
+        "actual_fps must be > 0: {rec_val}"
+    );
+    assert!(
+        rec_val["elapsed_ms"].as_f64().unwrap_or(0.0) > 0.0,
+        "elapsed_ms must be > 0: {rec_val}"
+    );
+    let bytes = rec_val["bytes"].as_u64().unwrap_or(0);
+    assert!(bytes > 512, "mp4 bytes must be > 512, got {bytes}");
+    assert_eq!(rec_val["evidence_class"], "observed");
+    assert_eq!(rec_val["session_mutated"], false);
+
+    let out_path = PathBuf::from(rec_val["path"].as_str().expect("path string"));
+    assert!(
+        out_path.is_file(),
+        "output mp4 file missing at {}",
+        out_path.display()
+    );
+    assert_eq!(out_path.extension().and_then(|e| e.to_str()), Some("mp4"));
+    assert_eq!(
+        std::fs::metadata(&out_path).expect("mp4 metadata").len(),
+        bytes
+    );
+
+    let leftover_rgb: Vec<_> = std::fs::read_dir(&artifacts_dir)
+        .expect("read artifacts_dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("rgb"))
+        .map(|e| e.path())
+        .collect();
+    assert!(
+        leftover_rgb.is_empty(),
+        "temporary .rgb files must be cleaned up, found: {leftover_rgb:?}"
+    );
+
     let logs_out = godot_runtime_mcp::mcp::dispatch_tool(
         &manager,
         "godot_get_logs",
