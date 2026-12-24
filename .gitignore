@@ -2,3 +2,4 @@
 /.superpowers/
 *.bak
 tests/fixtures/**/.godot/
+spikes/macos-display/out
