@@ -6,29 +6,38 @@ var out_dir := ""
 var shots: Array = []
 var marks := {}
 var info := {}
+var button: Button
+var presses := 0
+var clicked := false
 
 func _ready() -> void:
-	set_anchors_preset(Control.PRESET_FULL_RECT)
 	var left := ColorRect.new()
 	left.color = Color(0.9, 0.1, 0.1)
-	left.set_anchors_preset(Control.PRESET_FULL_RECT)
-	left.anchor_right = 0.5
+	left.position = Vector2(0, 0)
+	left.size = Vector2(320, 480)
 	add_child(left)
 	var right := ColorRect.new()
 	right.color = Color(0.1, 0.2, 0.9)
-	right.set_anchors_preset(Control.PRESET_FULL_RECT)
-	right.anchor_left = 0.5
+	right.position = Vector2(320, 0)
+	right.size = Vector2(320, 480)
 	add_child(right)
 	var label := Label.new()
 	label.text = "spike"
 	label.position = Vector2(20, 20)
 	add_child(label)
+	button = Button.new()
+	button.text = "click me"
+	button.position = Vector2(100, 100)
+	button.size = Vector2(200, 60)
+	button.pressed.connect(func(): presses += 1)
+	add_child(button)
 	var args := OS.get_cmdline_user_args()
 	out_dir = OS.get_environment("SPIKE_OUT")
 	if args.size() > 0:
 		out_dir = args[0]
 	start_ms = Time.get_ticks_msec()
 	info = {
+		"focused_at_start": DisplayServer.window_is_focused(),
 		"display_server": DisplayServer.get_name(),
 		"driver": RenderingServer.get_current_rendering_driver_name(),
 		"method": RenderingServer.get_current_rendering_method(),
@@ -43,11 +52,33 @@ func _process(_d: float) -> void:
 	var el := Time.get_ticks_msec() - start_ms
 	if el >= 2000 and not marks.has("f2"):
 		marks["f2"] = frames
+	if el >= 1500 and not clicked:
+		clicked = true
+		_click(button.global_position + button.size / 2.0)
 	if el >= 4000 and not marks.has("f4"):
 		marks["f4"] = frames
 		_shot("mid")
 	if el >= 6000:
 		_finish()
+
+func _click(pos: Vector2) -> void:
+	var mm := InputEventMouseMotion.new()
+	mm.position = pos
+	mm.global_position = pos
+	Input.parse_input_event(mm)
+	var down := InputEventMouseButton.new()
+	down.position = pos
+	down.global_position = pos
+	down.button_index = MOUSE_BUTTON_LEFT
+	down.pressed = true
+	down.button_mask = MOUSE_BUTTON_MASK_LEFT
+	Input.parse_input_event(down)
+	var up := InputEventMouseButton.new()
+	up.position = pos
+	up.global_position = pos
+	up.button_index = MOUSE_BUTTON_LEFT
+	up.pressed = false
+	Input.parse_input_event(up)
 
 func _shot(tag: String) -> void:
 	var img := get_viewport().get_texture().get_image()
@@ -75,6 +106,7 @@ func _finish() -> void:
 	info["win_pos"] = str(DisplayServer.window_get_position())
 	info["win_size"] = str(DisplayServer.window_get_size())
 	info["focused"] = DisplayServer.window_is_focused()
+	info["button_presses"] = presses
 	info["shots"] = shots
 	DirAccess.make_dir_recursive_absolute(out_dir)
 	var f := FileAccess.open(out_dir.path_join("godot.json"), FileAccess.WRITE)

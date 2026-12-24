@@ -1,7 +1,7 @@
 import json, os, sys
 out = sys.argv[1]
-print("| experiment | rendered | driver / adapter | fps(first/mid/last 2s) | godot took focus | front sequence | inject loaded |")
-print("|---|---|---|---|---|---|---|")
+print("| experiment | rendered | driver / adapter | fps(first/mid/last 2s) | godot took focus | front sequence | inject loaded | click ok | focused |")
+print("|---|---|---|---|---|---|---|---|---|")
 for name in sorted(os.listdir(out)):
     d = os.path.join(out, name)
     if not os.path.isdir(d):
@@ -29,4 +29,4 @@ for name in sorted(os.listdir(out)):
         loaded = "yes" if "[inject] loaded" in open(os.path.join(d, "stderr.log"), errors="replace").read() else "no"
     except Exception:
         pass
-    print(f"| {name} | {ok} | {adapter} | {fps} | {took} | {' > '.join(seq)} | {loaded} |")
+    print(f"| {name} | {ok} | {adapter} | {fps} | {took} | {' > '.join(seq)} | {loaded} | {g.get('button_presses','-')} | {g.get('focused','-')} |")
