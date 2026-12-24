@@ -12,7 +12,7 @@ var clicked := false
 var line: LineEdit
 var typed := false
 var warped := false
-var resized := false
+var did_resize := false
 var tip_checked := false
 
 func _ready() -> void:
@@ -62,6 +62,12 @@ func _process(_d: float) -> void:
 	var el := Time.get_ticks_msec() - start_ms
 	if el >= 2000 and not marks.has("f2"):
 		marks["f2"] = frames
+	if el >= 800 and not marks.has("hover"):
+		marks["hover"] = 1
+		var mv := InputEventMouseMotion.new()
+		mv.position = button.global_position + button.size / 2.0
+		mv.global_position = mv.position
+		Input.parse_input_event(mv)
 	if el >= 1500 and not clicked:
 		clicked = true
 		_click(button.global_position + button.size / 2.0)
@@ -78,8 +84,8 @@ func _process(_d: float) -> void:
 				k.unicode = ch.unicode_at(0)
 				k.pressed = pr
 				Input.parse_input_event(k)
-	if el >= 2400 and not resized:
-		resized = true
+	if el >= 2400 and not did_resize:
+		did_resize = true
 		DisplayServer.window_set_size(Vector2i(800, 600))
 	if el >= 3500 and not tip_checked:
 		tip_checked = true

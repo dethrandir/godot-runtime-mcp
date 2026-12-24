@@ -76,12 +76,17 @@ run_exp() { # name driver method inject_mode launcher
   return 0
 }
 
-for drv in "metal forward_plus" "vulkan forward_plus" "opengl3 gl_compatibility"; do
-  set -- $drv; dr=$1; me=$2
-  run_exp "direct_${dr}_plain" "$dr" "$me" "" direct
-  run_exp "direct_${dr}_a0focus" "$dr" "$me" accessory_alpha0_focus direct
-done
-run_exp "open_metal_a0focus" metal forward_plus accessory_alpha0_focus open
+if [ "$arch" = "x86_64" ]; then
+  run_exp "direct_opengl3_plain" opengl3 gl_compatibility "" direct
+  run_exp "direct_opengl3_a0focus" opengl3 gl_compatibility accessory_alpha0_focus direct
+else
+  for drv in "metal forward_plus" "vulkan forward_plus" "opengl3 gl_compatibility"; do
+    set -- $drv; dr=$1; me=$2
+    run_exp "direct_${dr}_a0focus" "$dr" "$me" accessory_alpha0_focus direct
+  done
+  run_exp "direct_metal_plain" metal forward_plus "" direct
+  run_exp "open_metal_a0focus" metal forward_plus accessory_alpha0_focus open
+fi
 
 echo "== embedded"
 mkdir -p "$OUT/embedded"
