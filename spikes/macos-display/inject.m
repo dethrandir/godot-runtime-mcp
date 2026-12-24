@@ -18,6 +18,19 @@ static BOOL my_setPolicy(id self, SEL _cmd, NSApplicationActivationPolicy p) {
 static void my_activateIgnoring(id self, SEL _cmd, BOOL b) { L("blocked activateIgnoringOtherApps:"); }
 static void my_activate(id self, SEL _cmd) { L("blocked activate"); }
 static BOOL my_runningActivate(id self, SEL _cmd, NSApplicationActivationOptions o) { L("blocked activateWithOptions:"); return YES; }
+static void fake_key(NSWindow *w) {
+	if (!strstr(mode, "focus")) return;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		id d = w.delegate;
+		if ([d respondsToSelector:@selector(windowDidBecomeKey:)]) {
+			L("fake windowDidBecomeKey");
+			[d windowDidBecomeKey:[NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:w]];
+		}
+		if ([d respondsToSelector:@selector(windowDidBecomeMain:)]) {
+			[d windowDidBecomeMain:[NSNotification notificationWithName:NSWindowDidBecomeMainNotification object:w]];
+		}
+	});
+}
 static void my_makeKeyAndOrderFront(id self, SEL _cmd, id sender) {
 	NSWindow *w = (NSWindow *)self;
 	if (strstr(mode, "alpha0")) {
@@ -26,6 +39,7 @@ static void my_makeKeyAndOrderFront(id self, SEL _cmd, id sender) {
 	}
 	L("makeKeyAndOrderFront -> orderFront (alpha=%.1f)", w.alphaValue);
 	((void (*)(id, SEL, id))orig_orderFront)(self, @selector(orderFront:), sender);
+	fake_key(w);
 }
 static void my_makeKeyWindow(id self, SEL _cmd) { L("blocked makeKeyWindow"); }
 

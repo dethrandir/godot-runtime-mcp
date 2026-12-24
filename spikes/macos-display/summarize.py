@@ -1,7 +1,7 @@
 import json, os, sys
 out = sys.argv[1]
-print("| experiment | rendered | driver / adapter | fps(first/mid/last 2s) | godot took focus | front sequence | inject loaded | click ok | focused |")
-print("|---|---|---|---|---|---|---|---|---|")
+print("| experiment | rendered | driver / adapter | fps(first/mid/last 2s) | godot took focus | front sequence | inject loaded | click | focused | typed | tooltip win | size | cursor before>after |")
+print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
 for name in sorted(os.listdir(out)):
     d = os.path.join(out, name)
     if not os.path.isdir(d):
@@ -29,4 +29,12 @@ for name in sorted(os.listdir(out)):
         loaded = "yes" if "[inject] loaded" in open(os.path.join(d, "stderr.log"), errors="replace").read() else "no"
     except Exception:
         pass
-    print(f"| {name} | {ok} | {adapter} | {fps} | {took} | {' > '.join(seq)} | {loaded} | {g.get('button_presses','-')} | {g.get('focused','-')} |")
+    cur = ""
+    try:
+        m = open(os.path.join(d, "meta.txt")).read()
+        cb = [l.split("=")[1] for l in m.splitlines() if l.startswith("cursor_before")]
+        ca = [l.split("=")[1] for l in m.splitlines() if l.startswith("cursor_after")]
+        cur = f"{cb[0]}>{ca[0]}" if cb and ca else ""
+    except Exception:
+        pass
+    print(f"| {name} | {ok} | {adapter} | {fps} | {took} | {' > '.join(seq)} | {loaded} | {g.get('button_presses','-')} | {g.get('focused','-')} | {g.get('line_text','-')} | {g.get('tooltip_windows','-')} | {g.get('win_size','-')}/{g.get('vp_size','-')} | {cur} |")

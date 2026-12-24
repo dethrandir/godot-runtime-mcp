@@ -20,6 +20,7 @@ echo "== environment" | tee "$OUT/env.txt"
 } >>"$OUT/env.txt" 2>&1
 screencapture -x "$OUT/env_screen.png" >>"$OUT/env.txt" 2>&1 || echo "screencapture failed" >>"$OUT/env.txt"
 
+clang "$HERE/curpos.c" -framework ApplicationServices -o "$WORK/curpos" 2>&1 | tee -a "$OUT/env.txt"
 echo "== fetch godot"
 arch=$(uname -m)
 base=https://github.com/godotengine/godot/releases/download/$GODOT_VERSION
@@ -46,6 +47,7 @@ run_exp() { # name driver method inject_mode launcher
   pkill -x Godot 2>/dev/null; pkill -x TextEdit 2>/dev/null; sleep 1
   open -a TextEdit; sleep 4
   echo "victim_front=$(front_bid)" >"$d/meta.txt"
+  "$WORK/curpos" set 900 700; sleep 0.3; echo "cursor_before=$("$WORK/curpos")" >>"$d/meta.txt"
   poll "$d/front.log" & local pollpid=$!
   ( sleep 4; screencapture -x "$d/screen.png" 2>>"$d/meta.txt" ) &
   local args=(--path "$PROJECT" --rendering-driver "$driver" --rendering-method "$method" --audio-driver Dummy --resolution 640x480 --windowed -- "$d")
@@ -68,6 +70,7 @@ run_exp() { # name driver method inject_mode launcher
     while [ ! -f "$d/godot.json" ] && [ $i -lt 400 ]; do sleep 0.1; i=$((i+1)); done
     sleep 1; pkill -x Godot 2>/dev/null; sleep 1
   fi
+  echo "cursor_after=$("$WORK/curpos")" >>"$d/meta.txt"
   kill $pollpid 2>/dev/null; wait $pollpid 2>/dev/null
   pkill -x TextEdit 2>/dev/null
   return 0
@@ -76,12 +79,9 @@ run_exp() { # name driver method inject_mode launcher
 for drv in "metal forward_plus" "vulkan forward_plus" "opengl3 gl_compatibility"; do
   set -- $drv; dr=$1; me=$2
   run_exp "direct_${dr}_plain" "$dr" "$me" "" direct
-  run_exp "open_${dr}_plain" "$dr" "$me" "" open
-  run_exp "direct_${dr}_accessory" "$dr" "$me" accessory direct
-  run_exp "direct_${dr}_accessory_alpha0" "$dr" "$me" accessory_alpha0 direct
-  run_exp "direct_${dr}_prohibited_alpha0" "$dr" "$me" prohibited_alpha0 direct
-  run_exp "open_${dr}_accessory_alpha0" "$dr" "$me" accessory_alpha0 open
+  run_exp "direct_${dr}_a0focus" "$dr" "$me" accessory_alpha0_focus direct
 done
+run_exp "open_metal_a0focus" metal forward_plus accessory_alpha0_focus open
 
 echo "== embedded"
 mkdir -p "$OUT/embedded"

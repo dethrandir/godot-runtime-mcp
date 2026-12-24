@@ -9,6 +9,11 @@ var info := {}
 var button: Button
 var presses := 0
 var clicked := false
+var line: LineEdit
+var typed := false
+var warped := false
+var resized := false
+var tip_checked := false
 
 func _ready() -> void:
 	var left := ColorRect.new()
@@ -29,8 +34,13 @@ func _ready() -> void:
 	button.text = "click me"
 	button.position = Vector2(100, 100)
 	button.size = Vector2(200, 60)
+	button.tooltip_text = "tip"
 	button.pressed.connect(func(): presses += 1)
 	add_child(button)
+	line = LineEdit.new()
+	line.position = Vector2(100, 250)
+	line.size = Vector2(300, 40)
+	add_child(line)
 	var args := OS.get_cmdline_user_args()
 	out_dir = OS.get_environment("SPIKE_OUT")
 	if args.size() > 0:
@@ -55,6 +65,30 @@ func _process(_d: float) -> void:
 	if el >= 1500 and not clicked:
 		clicked = true
 		_click(button.global_position + button.size / 2.0)
+	if el >= 1700 and not warped:
+		warped = true
+		Input.warp_mouse(Vector2(50, 50))
+	if el >= 2000 and not typed:
+		typed = true
+		line.grab_focus()
+		for ch in "hi":
+			for pr in [true, false]:
+				var k := InputEventKey.new()
+				k.keycode = OS.find_keycode_from_string(ch.to_upper())
+				k.unicode = ch.unicode_at(0)
+				k.pressed = pr
+				Input.parse_input_event(k)
+	if el >= 2400 and not resized:
+		resized = true
+		DisplayServer.window_set_size(Vector2i(800, 600))
+	if el >= 3500 and not tip_checked:
+		tip_checked = true
+		var n := 0
+		for c in get_tree().root.get_children():
+			if c is Window and c.visible:
+				n += 1
+		info["tooltip_windows"] = n
+		info["hovered"] = str(get_viewport().gui_get_hovered_control())
 	if el >= 4000 and not marks.has("f4"):
 		marks["f4"] = frames
 		_shot("mid")
@@ -107,6 +141,8 @@ func _finish() -> void:
 	info["win_size"] = str(DisplayServer.window_get_size())
 	info["focused"] = DisplayServer.window_is_focused()
 	info["button_presses"] = presses
+	info["line_text"] = line.text
+	info["vp_size"] = str(get_viewport().get_visible_rect().size)
 	info["shots"] = shots
 	DirAccess.make_dir_recursive_absolute(out_dir)
 	var f := FileAccess.open(out_dir.path_join("godot.json"), FileAccess.WRITE)
