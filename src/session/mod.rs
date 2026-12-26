@@ -345,7 +345,7 @@ impl SessionManager {
                 preferred_backend,
                 preferred_renderer,
                 opts.renderer,
-            ),
+            )?,
             configured_gpu_index,
         );
         let allow_cascade = opts.renderer == RendererMode::Auto;
@@ -1559,6 +1559,7 @@ mod tests {
         assert_eq!(inspect_val["evidence_class"], "inspection_camera");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_expand_launch_attempts_adds_gpu_zero_only_when_unset() {
         let base = plan_backend_attempts_with_preferred(
@@ -1566,6 +1567,7 @@ mod tests {
             RendererMode::Auto,
             RendererMode::Auto,
         );
+        let base = base.unwrap();
         let expanded = expand_launch_attempts(base.clone(), None);
         assert_eq!(expanded[0].gpu_index, None);
         assert_eq!(expanded[1].backend, BackendKind::LinuxWestonGl);

@@ -155,6 +155,11 @@ impl DisplayBackend for LinuxWestonGlBackend {
         let effective_renderer = match spec.renderer {
             RendererMode::Auto | RendererMode::Vulkan => RendererMode::Vulkan,
             RendererMode::Opengl3 => RendererMode::Opengl3,
+            RendererMode::Metal => {
+                return Err(McpError::DisplayBackend(
+                    "the metal renderer requires macOS".into(),
+                ))
+            }
             RendererMode::SoftwareGl | RendererMode::SoftwareVulkan => {
                 return Err(McpError::DisplayBackend(format!(
                     "linux-weston-gl backend does not support software renderer {}",
@@ -223,6 +228,11 @@ pub fn build_launch_context(
     let effective_renderer = match renderer {
         RendererMode::Auto | RendererMode::Vulkan => RendererMode::Vulkan,
         RendererMode::Opengl3 => RendererMode::Opengl3,
+        RendererMode::Metal => {
+            return Err(McpError::DisplayBackend(
+                "the metal renderer requires macOS".into(),
+            ))
+        }
         RendererMode::SoftwareGl | RendererMode::SoftwareVulkan => {
             return Err(McpError::DisplayBackend(format!(
                 "linux-weston-gl backend does not support software renderer {renderer}"

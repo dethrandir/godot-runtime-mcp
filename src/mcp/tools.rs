@@ -144,8 +144,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "renderer": {
                         "type": "string",
-                        "enum": ["auto", "vulkan", "opengl3", "software_vulkan", "software_gl"],
-                        "description": "Renderer mode (default \"auto\")."
+                        "enum": ["auto", "metal", "vulkan", "opengl3", "software_vulkan", "software_gl"],
+                        "description": "Renderer mode (default \"auto\"). macOS supports auto, metal, and opengl3."
                     },
                     "gpu_index": {
                         "type": "integer",
@@ -2355,12 +2355,13 @@ fn optional_string_array(
 fn parse_renderer_mode(raw: &str) -> std::result::Result<RendererMode, ToolCallOutput> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "auto" => Ok(RendererMode::Auto),
+        "metal" => Ok(RendererMode::Metal),
         "vulkan" => Ok(RendererMode::Vulkan),
         "opengl3" => Ok(RendererMode::Opengl3),
         "software_vulkan" => Ok(RendererMode::SoftwareVulkan),
         "software_gl" => Ok(RendererMode::SoftwareGl),
         other => Err(ToolCallOutput::invalid_params(format!(
-            "invalid renderer '{other}'; expected auto, vulkan, opengl3, software_vulkan, or software_gl"
+            "invalid renderer '{other}'; expected auto, metal, vulkan, opengl3, software_vulkan, or software_gl"
         ))),
     }
 }
@@ -2369,6 +2370,17 @@ fn parse_renderer_mode(raw: &str) -> std::result::Result<RendererMode, ToolCallO
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn test_parse_metal_renderer() {
+        assert_eq!(parse_renderer_mode("metal").unwrap(), RendererMode::Metal);
+        assert!(
+            parse_renderer_mode("invalid").unwrap_err().content[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("metal")
+        );
+    }
 
     #[test]
     fn test_tool_definitions_contain_all_22_tools_with_schemas() {
@@ -2631,7 +2643,8 @@ mod tests {
                 weston_cfg.display.preferred_backend,
                 weston_cfg.display.preferred_renderer,
                 omitted_opts.renderer,
-            ),
+            )
+            .unwrap(),
             vec![
                 BackendAttempt {
                     backend: BackendKind::LinuxWestonGl,
@@ -2670,7 +2683,8 @@ mod tests {
             xvfb_cfg.display.preferred_backend,
             xvfb_cfg.display.preferred_renderer,
             xvfb_opts.renderer,
-        );
+        )
+        .unwrap();
         assert_eq!(
             xvfb_attempts[0],
             BackendAttempt {
@@ -2692,7 +2706,8 @@ mod tests {
                 weston_cfg.display.preferred_backend,
                 weston_cfg.display.preferred_renderer,
                 explicit_opts.renderer,
-            ),
+            )
+            .unwrap(),
             vec![BackendAttempt {
                 backend: BackendKind::LinuxWestonGl,
                 renderer: RendererMode::Vulkan,

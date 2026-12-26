@@ -239,6 +239,11 @@ pub fn build_launch_context(
             }
         }
         RendererMode::Auto => unreachable!(),
+        RendererMode::Metal => {
+            return Err(McpError::DisplayBackend(
+                "the metal renderer requires macOS".into(),
+            ))
+        }
     }
 
     Ok(DisplayLaunchContext {

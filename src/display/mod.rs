@@ -65,7 +65,6 @@ pub struct BackendAttempt {
     pub renderer: RendererMode,
 }
 
-#[cfg(target_os = "linux")]
 const LINUX_FALLBACK_TIERS: [BackendAttempt; 4] = [
     BackendAttempt {
         backend: BackendKind::LinuxWestonGl,
@@ -85,10 +84,30 @@ const LINUX_FALLBACK_TIERS: [BackendAttempt; 4] = [
     },
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetPlatform {
+    Linux,
+    Macos,
+    Windows,
+    Other,
+}
+
+pub fn current_platform() -> TargetPlatform {
+    if cfg!(target_os = "linux") {
+        TargetPlatform::Linux
+    } else if cfg!(target_os = "macos") {
+        TargetPlatform::Macos
+    } else if cfg!(windows) {
+        TargetPlatform::Windows
+    } else {
+        TargetPlatform::Other
+    }
+}
+
 pub fn plan_backend_attempts(
     preferred_backend: BackendKind,
     requested_renderer: RendererMode,
-) -> Vec<BackendAttempt> {
+) -> Result<Vec<BackendAttempt>> {
     plan_backend_attempts_with_preferred(preferred_backend, RendererMode::Auto, requested_renderer)
 }
 
@@ -96,135 +115,102 @@ pub fn plan_backend_attempts_with_preferred(
     preferred_backend: BackendKind,
     preferred_renderer: RendererMode,
     requested_renderer: RendererMode,
-) -> Vec<BackendAttempt> {
-    #[cfg(target_os = "linux")]
-    {
-        if requested_renderer == RendererMode::Auto {
-            if preferred_backend == BackendKind::Win32Desktop {
-                let renderer = if preferred_renderer == RendererMode::Auto {
-                    RendererMode::Auto
-                } else {
-                    preferred_renderer
-                };
-                return vec![BackendAttempt {
-                    backend: BackendKind::Win32Desktop,
-                    renderer,
-                }];
-            }
+) -> Result<Vec<BackendAttempt>> {
+    plan_attempts_for_platform(
+        current_platform(),
+        preferred_backend,
+        preferred_renderer,
+        requested_renderer,
+    )
+}
 
-            let first = match (preferred_backend, preferred_renderer) {
-                (_, RendererMode::SoftwareGl) => BackendAttempt {
-                    backend: BackendKind::LinuxXvfb,
-                    renderer: RendererMode::SoftwareGl,
-                },
-                (_, RendererMode::SoftwareVulkan) => BackendAttempt {
-                    backend: BackendKind::LinuxXvfb,
-                    renderer: RendererMode::SoftwareVulkan,
-                },
-                (BackendKind::LinuxXvfb, RendererMode::Auto) => BackendAttempt {
-                    backend: BackendKind::LinuxXvfb,
-                    renderer: RendererMode::SoftwareGl,
-                },
-                (
-                    BackendKind::LinuxXvfb,
-                    renderer @ (RendererMode::Vulkan | RendererMode::Opengl3),
-                ) => BackendAttempt {
-                    backend: BackendKind::LinuxXvfb,
-                    renderer,
-                },
-                (BackendKind::Auto | BackendKind::LinuxWestonGl, RendererMode::Auto) => {
-                    BackendAttempt {
-                        backend: BackendKind::LinuxWestonGl,
-                        renderer: RendererMode::Vulkan,
-                    }
-                }
-                (
-                    BackendKind::Auto | BackendKind::LinuxWestonGl,
-                    renderer @ (RendererMode::Vulkan | RendererMode::Opengl3),
-                ) => BackendAttempt {
-                    backend: BackendKind::LinuxWestonGl,
-                    renderer,
-                },
-                (BackendKind::Win32Desktop, _) => unreachable!(),
+pub fn plan_attempts_for_platform(
+    platform: TargetPlatform,
+    preferred_backend: BackendKind,
+    preferred_renderer: RendererMode,
+    requested_renderer: RendererMode,
+) -> Result<Vec<BackendAttempt>> {
+    use BackendKind::{LinuxWestonGl, LinuxXvfb, MacosNative, Win32Desktop};
+    use RendererMode::{Auto, Metal, Opengl3, SoftwareGl, SoftwareVulkan, Vulkan};
+
+    let automatic = requested_renderer == Auto;
+    let renderer = if automatic {
+        preferred_renderer
+    } else {
+        requested_renderer
+    };
+
+    match platform {
+        TargetPlatform::Macos => {
+            if !matches!(preferred_backend, BackendKind::Auto | MacosNative) {
+                return Err(McpError::Config(format!(
+                    "display backend '{preferred_backend}' is not supported on macOS; use 'auto' or 'macos-native'"
+                )));
+            }
+            let attempt = |renderer| BackendAttempt {
+                backend: MacosNative,
+                renderer,
             };
-
+            if automatic {
+                return Ok(if renderer == Opengl3 {
+                    vec![attempt(Opengl3), attempt(Metal)]
+                } else {
+                    vec![attempt(Metal), attempt(Opengl3)]
+                });
+            }
+            if matches!(renderer, Metal | Opengl3) {
+                return Ok(vec![attempt(renderer)]);
+            }
+            Err(McpError::Config(format!(
+                "renderer '{renderer}' is not supported on macOS; use 'auto', 'metal', or 'opengl3'"
+            )))
+        }
+        TargetPlatform::Linux => {
+            if preferred_backend == MacosNative {
+                return Err(McpError::Config("macos-native requires macOS".into()));
+            }
+            if renderer == Metal {
+                return Err(McpError::Config("the metal renderer requires macOS".into()));
+            }
+            if preferred_backend == Win32Desktop {
+                return Ok(vec![BackendAttempt {
+                    backend: Win32Desktop,
+                    renderer,
+                }]);
+            }
+            let backend = if preferred_backend == LinuxXvfb
+                || matches!(renderer, SoftwareGl | SoftwareVulkan)
+            {
+                LinuxXvfb
+            } else {
+                LinuxWestonGl
+            };
+            let renderer = match (backend, renderer) {
+                (LinuxXvfb, Auto) => SoftwareGl,
+                (_, Auto) => Vulkan,
+                (_, renderer) => renderer,
+            };
+            let first = BackendAttempt { backend, renderer };
             let mut attempts = vec![first];
-            for tier in LINUX_FALLBACK_TIERS {
-                if !attempts.contains(&tier) {
-                    attempts.push(tier);
-                }
+            if automatic {
+                attempts.extend(
+                    LINUX_FALLBACK_TIERS
+                        .into_iter()
+                        .filter(|tier| *tier != first),
+                );
             }
-            return attempts;
+            Ok(attempts)
         }
-
-        match (preferred_backend, requested_renderer) {
-            (BackendKind::Win32Desktop, _) => vec![BackendAttempt {
-                backend: BackendKind::Win32Desktop,
-                renderer: requested_renderer,
-            }],
-            (
-                BackendKind::Auto | BackendKind::LinuxWestonGl | BackendKind::LinuxXvfb,
-                RendererMode::SoftwareGl,
-            ) => vec![BackendAttempt {
-                backend: BackendKind::LinuxXvfb,
-                renderer: RendererMode::SoftwareGl,
-            }],
-            (
-                BackendKind::Auto | BackendKind::LinuxWestonGl | BackendKind::LinuxXvfb,
-                RendererMode::SoftwareVulkan,
-            ) => vec![BackendAttempt {
-                backend: BackendKind::LinuxXvfb,
-                renderer: RendererMode::SoftwareVulkan,
-            }],
-            (BackendKind::Auto | BackendKind::LinuxWestonGl, RendererMode::Vulkan) => {
-                vec![BackendAttempt {
-                    backend: BackendKind::LinuxWestonGl,
-                    renderer: RendererMode::Vulkan,
-                }]
-            }
-            (BackendKind::Auto | BackendKind::LinuxWestonGl, RendererMode::Opengl3) => {
-                vec![BackendAttempt {
-                    backend: BackendKind::LinuxWestonGl,
-                    renderer: RendererMode::Opengl3,
-                }]
-            }
-            (BackendKind::LinuxXvfb, RendererMode::Vulkan) => vec![BackendAttempt {
-                backend: BackendKind::LinuxXvfb,
-                renderer: RendererMode::Vulkan,
-            }],
-            (BackendKind::LinuxXvfb, RendererMode::Opengl3) => vec![BackendAttempt {
-                backend: BackendKind::LinuxXvfb,
-                renderer: RendererMode::Opengl3,
-            }],
-            (_, RendererMode::Auto) => unreachable!(),
+        TargetPlatform::Windows => {
+            let backend = match preferred_backend {
+                BackendKind::Auto => Win32Desktop,
+                other => other,
+            };
+            Ok(vec![BackendAttempt { backend, renderer }])
         }
-    }
-
-    #[cfg(windows)]
-    {
-        let backend = match preferred_backend {
-            BackendKind::Auto => BackendKind::Win32Desktop,
-            other => other,
-        };
-        let renderer = if requested_renderer == RendererMode::Auto {
-            preferred_renderer
-        } else {
-            requested_renderer
-        };
-        vec![BackendAttempt { backend, renderer }]
-    }
-
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        let renderer = if requested_renderer == RendererMode::Auto {
-            preferred_renderer
-        } else {
-            requested_renderer
-        };
-        vec![BackendAttempt {
-            backend: preferred_backend,
-            renderer,
-        }]
+        TargetPlatform::Other => Err(McpError::Config(
+            "no supported display backend for this platform".into(),
+        )),
     }
 }
 
@@ -258,6 +244,9 @@ pub fn create_backend(kind: BackendKind) -> Result<Box<dyn DisplayBackend>> {
                 ))
             }
         }
+        BackendKind::MacosNative => Err(McpError::UnsupportedInV1(
+            "macos-native display backend is only supported on macOS".into(),
+        )),
         BackendKind::Win32Desktop => {
             #[cfg(windows)]
             {
@@ -402,9 +391,52 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    fn test_macos_renderer_planning() {
+        use BackendKind::{Auto, MacosNative};
+        use RendererMode::{Metal, Opengl3, SoftwareGl, SoftwareVulkan, Vulkan};
+
+        let plan = |backend, preferred, requested| {
+            plan_attempts_for_platform(TargetPlatform::Macos, backend, preferred, requested)
+        };
+        let attempts = |renderers: &[RendererMode]| {
+            renderers
+                .iter()
+                .map(|&renderer| BackendAttempt {
+                    backend: MacosNative,
+                    renderer,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            plan(Auto, RendererMode::Auto, RendererMode::Auto).unwrap(),
+            attempts(&[Metal, Opengl3])
+        );
+        assert_eq!(
+            plan(MacosNative, Opengl3, RendererMode::Auto).unwrap(),
+            attempts(&[Opengl3, Metal])
+        );
+        for renderer in [Metal, Opengl3] {
+            assert_eq!(
+                plan(Auto, Opengl3, renderer).unwrap(),
+                attempts(&[renderer])
+            );
+        }
+        for renderer in [Vulkan, SoftwareVulkan, SoftwareGl] {
+            assert!(
+                matches!(plan(Auto, Metal, renderer), Err(McpError::Config(msg))
+                if msg.contains("macOS") && msg.contains("'auto', 'metal', or 'opengl3'"))
+            );
+        }
+        assert!(matches!(
+            plan(BackendKind::LinuxWestonGl, Metal, Metal),
+            Err(McpError::Config(msg)) if msg.contains("macos-native")
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn test_plan_auto_cascades_in_priority_order() {
-        let attempts = plan_backend_attempts(BackendKind::Auto, RendererMode::Auto);
-        #[cfg(target_os = "linux")]
+        let attempts = plan_backend_attempts(BackendKind::Auto, RendererMode::Auto).unwrap();
         assert_eq!(
             attempts,
             vec![
@@ -428,9 +460,11 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_plan_explicit_vulkan_does_not_downgrade() {
-        let attempts = plan_backend_attempts(BackendKind::LinuxWestonGl, RendererMode::Vulkan);
+        let attempts =
+            plan_backend_attempts(BackendKind::LinuxWestonGl, RendererMode::Vulkan).unwrap();
         assert_eq!(
             attempts,
             vec![BackendAttempt {
@@ -447,7 +481,8 @@ mod tests {
             BackendKind::LinuxWestonGl,
             RendererMode::Vulkan,
             RendererMode::Auto,
-        );
+        )
+        .unwrap();
         assert_eq!(
             attempts,
             vec![
@@ -478,7 +513,8 @@ mod tests {
             BackendKind::LinuxXvfb,
             RendererMode::SoftwareGl,
             RendererMode::Auto,
-        );
+        )
+        .unwrap();
         assert_eq!(
             attempts,
             vec![
@@ -509,7 +545,8 @@ mod tests {
             BackendKind::LinuxWestonGl,
             RendererMode::Opengl3,
             RendererMode::Vulkan,
-        );
+        )
+        .unwrap();
         assert_eq!(
             attempts,
             vec![BackendAttempt {
@@ -519,17 +556,19 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_plan_software_renderer_switches_to_xvfb() {
         assert_eq!(
-            plan_backend_attempts(BackendKind::LinuxWestonGl, RendererMode::SoftwareVulkan),
+            plan_backend_attempts(BackendKind::LinuxWestonGl, RendererMode::SoftwareVulkan)
+                .unwrap(),
             vec![BackendAttempt {
                 backend: BackendKind::LinuxXvfb,
                 renderer: RendererMode::SoftwareVulkan,
             }]
         );
         assert_eq!(
-            plan_backend_attempts(BackendKind::LinuxWestonGl, RendererMode::SoftwareGl),
+            plan_backend_attempts(BackendKind::LinuxWestonGl, RendererMode::SoftwareGl).unwrap(),
             vec![BackendAttempt {
                 backend: BackendKind::LinuxXvfb,
                 renderer: RendererMode::SoftwareGl,

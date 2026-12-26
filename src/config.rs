@@ -19,6 +19,7 @@ pub enum BackendKind {
     Auto,
     LinuxWestonGl,
     LinuxXvfb,
+    MacosNative,
     Win32Desktop,
 }
 
@@ -28,6 +29,7 @@ impl BackendKind {
             BackendKind::Auto => "auto",
             BackendKind::LinuxWestonGl => "linux-weston-gl",
             BackendKind::LinuxXvfb => "linux-xvfb",
+            BackendKind::MacosNative => "macos-native",
             BackendKind::Win32Desktop => "win32-desktop",
         }
     }
@@ -46,6 +48,7 @@ pub enum RendererMode {
     Auto,
     Vulkan,
     Opengl3,
+    Metal,
     SoftwareVulkan,
     SoftwareGl,
 }
@@ -56,6 +59,7 @@ impl RendererMode {
             RendererMode::Auto => "auto",
             RendererMode::Vulkan => "vulkan",
             RendererMode::Opengl3 => "opengl3",
+            RendererMode::Metal => "metal",
             RendererMode::SoftwareVulkan => "software_vulkan",
             RendererMode::SoftwareGl => "software_gl",
         }
