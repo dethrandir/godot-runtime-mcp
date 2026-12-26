@@ -15,6 +15,12 @@ const PROBE_HEIGHT: u32 = 360;
 const PROBE_LAUNCH_TIMEOUT_MS: u64 = 15_000;
 const PROBE_COMMAND_TIMEOUT_MS: u64 = 10_000;
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_PROBE_CANDIDATES: [(BackendKind, RendererMode); 2] = [
+    (BackendKind::MacosNative, RendererMode::Metal),
+    (BackendKind::MacosNative, RendererMode::Opengl3),
+];
+
 pub const PROBE_PROJECT_GODOT: &str = r#"config_version=5
 
 [application]
@@ -257,7 +263,26 @@ pub async fn run_smoke_probe(godot_executable: &Path, test_all: bool) -> ProbeRe
         }
     }
 
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    for (backend, renderer) in MACOS_PROBE_CANDIDATES {
+        let (result, _) = run_candidate(
+            godot_executable,
+            &project_dir,
+            temp_dir.path(),
+            &mut shot_seq,
+            backend,
+            renderer,
+            None,
+        )
+        .await;
+        let passed = result.success;
+        results.push(result);
+        if passed && !test_all {
+            break;
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let (res, _) = run_candidate(
             godot_executable,
@@ -511,6 +536,17 @@ mod tests {
             data.extend_from_slice(&rgba);
         }
         writer.write_image_data(&data).unwrap();
+    }
+
+    #[test]
+    fn test_macos_probe_candidate_order_is_metal_then_opengl3() {
+        assert_eq!(
+            MACOS_PROBE_CANDIDATES,
+            [
+                (BackendKind::MacosNative, RendererMode::Metal),
+                (BackendKind::MacosNative, RendererMode::Opengl3),
+            ]
+        );
     }
 
     #[test]

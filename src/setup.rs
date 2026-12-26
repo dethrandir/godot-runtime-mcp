@@ -1046,6 +1046,22 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_macos_vscode_and_cline_paths() {
+        let home = Path::new("/Users/test");
+        let env = SetupEnv::empty();
+        let code = home.join("Library/Application Support/Code/User");
+        assert_eq!(
+            resolve_agent_config_path_with_env(find_agent("vscode").unwrap(), home, &env),
+            code.join("mcp.json")
+        );
+        assert_eq!(
+            resolve_agent_config_path_with_env(find_agent("cline").unwrap(), home, &env),
+            code.join("globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json")
+        );
+    }
+
     #[test]
     fn test_known_agents_contains_all_seventeen_targets() {
         let agents = known_agents();

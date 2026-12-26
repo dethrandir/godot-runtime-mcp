@@ -144,6 +144,39 @@ struct DoctorGodotReport {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct MacosDoctorInfo {
+    os_version: Option<String>,
+    arch: &'static str,
+    gui_session: Option<String>,
+    backend: &'static str,
+}
+
+fn detect_macos_info() -> Option<MacosDoctorInfo> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+
+    let first_line = |program: &str, arg: &str| {
+        let output = Command::new(program).arg(arg).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+    };
+    Some(MacosDoctorInfo {
+        os_version: first_line("sw_vers", "-productVersion"),
+        arch: std::env::consts::ARCH,
+        gui_session: first_line("launchctl", "managername"),
+        backend: "macos-native",
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct DoctorReport {
     healthy: bool,
     config_path: Option<PathBuf>,
@@ -151,6 +184,8 @@ struct DoctorReport {
     config_error: Option<String>,
     godot: DoctorGodotReport,
     backends: BackendChecks,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    macos: Option<MacosDoctorInfo>,
     probe: Option<ProbeReport>,
     probe_skipped: bool,
     hints: Vec<String>,
@@ -216,8 +251,9 @@ async fn run_init(args: InitArgs) -> Result<(), String> {
     }
 
     let backends = check_backend_tools();
-    print_backend_summary(&backends);
-    let hints = build_remediation_hints(Some(&godot_exe), &backends, None);
+    let macos = detect_macos_info();
+    print_backend_summary(&backends, macos.as_ref());
+    let hints = build_remediation_hints(Some(&godot_exe), &backends, None, macos.as_ref());
     if !hints.is_empty() {
         println!("\nInstall hints:");
         for hint in &hints {
@@ -420,10 +456,20 @@ async fn run_doctor(args: DoctorArgs) -> Result<(), String> {
         None
     };
 
-    let hints = build_remediation_hints(resolved_godot.as_deref(), &backends, probe.as_ref());
-    let has_any_backend = backends.weston.available || backends.xvfb.available;
+    let macos = detect_macos_info();
+    let hints = build_remediation_hints(
+        resolved_godot.as_deref(),
+        &backends,
+        probe.as_ref(),
+        macos.as_ref(),
+    );
+    let has_any_backend = macos.as_ref().map_or(
+        backends.weston.available || backends.xvfb.available,
+        |info| info.gui_session.as_deref() == Some("Aqua"),
+    );
     let healthy = resolved_godot.is_some()
         && config_error.is_none()
+        && (macos.is_none() || has_any_backend)
         && if args.skip_probe {
             has_any_backend
         } else {
@@ -445,6 +491,7 @@ async fn run_doctor(args: DoctorArgs) -> Result<(), String> {
             discovered,
         },
         backends,
+        macos,
         probe,
         probe_skipped: args.skip_probe,
         hints,
@@ -543,9 +590,24 @@ fn build_remediation_hints(
     godot_exe: Option<&Path>,
     backends: &BackendChecks,
     probe: Option<&ProbeReport>,
+    macos: Option<&MacosDoctorInfo>,
 ) -> Vec<String> {
     let mut hints = Vec::new();
-    if godot_exe.is_none() {
+    if let Some(macos) = macos {
+        if macos.gui_session.as_deref() != Some("Aqua") {
+            hints.push("Run godot-runtime-mcp from an Aqua GUI login session.".into());
+        }
+        if !godot_exe.is_some_and(|path| {
+            path.ends_with("Contents/MacOS/Godot")
+                && path
+                    .ancestors()
+                    .nth(3)
+                    .and_then(Path::extension)
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        }) {
+            hints.push("Install the official Godot.app 4.8-stable in /Applications or pass its path with --godot.".into());
+        }
+    } else if godot_exe.is_none() {
         hints.push(
             "Install Godot 4 or pass `--godot /path/to/godot4` (or set GODOT_RUNTIME_MCP_GODOT)."
                 .to_string(),
@@ -585,7 +647,21 @@ fn build_remediation_hints(
     hints
 }
 
-fn print_backend_summary(backends: &BackendChecks) {
+fn print_backend_summary(backends: &BackendChecks, macos: Option<&MacosDoctorInfo>) {
+    if let Some(info) = macos {
+        println!(
+            "macOS {} ({})",
+            info.os_version.as_deref().unwrap_or("unknown"),
+            info.arch
+        );
+        println!(
+            "GUI session: {}",
+            info.gui_session.as_deref().unwrap_or("unknown")
+        );
+        println!("Display backend: {}", info.backend);
+        return;
+    }
+
     match (&backends.weston.path, &backends.weston.version) {
         (Some(p), Some(v)) => println!("weston: {} ({v})", p.display()),
         (Some(p), None) => println!("weston: {}", p.display()),
@@ -683,7 +759,7 @@ fn print_doctor_human(report: &DoctorReport) {
         ),
     }
 
-    print_backend_summary(&report.backends);
+    print_backend_summary(&report.backends, report.macos.as_ref());
 
     if report.probe_skipped {
         println!("Smoke probe: skipped (--skip-probe)");

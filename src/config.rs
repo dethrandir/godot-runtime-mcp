@@ -260,6 +260,46 @@ pub fn save_config(path: Option<&Path>, cfg: &AppConfig) -> Result<PathBuf> {
     Ok(target)
 }
 
+const MACOS_APP_EXECUTABLE: &str = "Contents/MacOS/Godot";
+
+fn normalize_godot_override(path: &Path) -> PathBuf {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        && path.is_dir()
+    {
+        let executable = path.join(MACOS_APP_EXECUTABLE);
+        if executable.is_file() {
+            return executable;
+        }
+    }
+    path.to_owned()
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn discover_macos_app_bundles_in(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut apps: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if !name.starts_with("godot") || !name.ends_with(".app") {
+                    return None;
+                }
+                let executable = entry.path().join(MACOS_APP_EXECUTABLE);
+                is_candidate_executable(&executable).then_some(executable)
+            })
+            .collect();
+        apps.sort();
+        candidates.extend(apps);
+    }
+    candidates
+}
+
 pub fn discover_godot_executables() -> Vec<DiscoveredGodot> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
 
@@ -268,7 +308,7 @@ pub fn discover_godot_executables() -> Vec<DiscoveredGodot> {
             let s = val.to_string_lossy();
             let trimmed = s.trim();
             if !trimmed.is_empty() {
-                let p = PathBuf::from(trimmed);
+                let p = normalize_godot_override(Path::new(trimmed));
                 let resolved = if p.components().count() == 1 && !p.is_file() {
                     find_in_path(trimmed).unwrap_or(p)
                 } else {
@@ -277,6 +317,19 @@ pub fn discover_godot_executables() -> Vec<DiscoveredGodot> {
                 candidates.push((resolved, format!("env:{env_key}")));
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut roots = vec![PathBuf::from("/Applications")];
+        if let Some(home) = dirs::home_dir() {
+            roots.push(home.join("Applications"));
+        }
+        candidates.extend(
+            discover_macos_app_bundles_in(&roots)
+                .into_iter()
+                .map(|path| (path, "macos-app".into())),
+        );
     }
 
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -354,8 +407,9 @@ pub fn resolve_godot_executable(
     config: Option<&AppConfig>,
 ) -> Result<PathBuf> {
     if let Some(path) = override_path {
+        let path = normalize_godot_override(path);
         if path.is_file() {
-            return Ok(path.to_path_buf());
+            return Ok(path);
         }
         if path.components().count() == 1 {
             if let Some(name) = path.to_str() {
@@ -371,9 +425,9 @@ pub fn resolve_godot_executable(
     }
 
     if let Some(env_val) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        let env_path = Path::new(env_val);
+        let env_path = normalize_godot_override(Path::new(env_val));
         if env_path.is_file() {
-            return Ok(env_path.to_path_buf());
+            return Ok(env_path);
         }
         if env_path.components().count() == 1 {
             if let Some(found) = find_in_path(env_val) {
@@ -387,8 +441,9 @@ pub fn resolve_godot_executable(
 
     if let Some(cfg) = config {
         if let Some(exe) = &cfg.godot.executable {
+            let exe = normalize_godot_override(exe);
             if exe.is_file() {
-                return Ok(exe.clone());
+                return Ok(exe);
             }
             return Err(McpError::GodotNotFound(format!(
                 "configured Godot executable not found: {}",
@@ -403,7 +458,11 @@ pub fn resolve_godot_executable(
         .map(|d| d.path)
         .ok_or_else(|| {
             McpError::GodotNotFound(
-                "no Godot 4 executable found in overrides, config, PATH, Steam, or Flatpak".into(),
+                if cfg!(target_os = "macos") {
+                    "no Godot 4 executable found; install the official 4.8-stable Godot.app in /Applications or pass --godot"
+                } else {
+                    "no Godot 4 executable found in overrides, config, PATH, Steam, or Flatpak"
+                }.into(),
             )
         })
 }
@@ -558,6 +617,49 @@ fn probe_godot_version(path: &Path, timeout: Duration) -> Option<String> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_macos_app_bundle_discovery_and_override() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let make_app = |name: &str| {
+            let app = temp.path().join(name);
+            let exe = app.join(MACOS_APP_EXECUTABLE);
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(&exe, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            (app, exe)
+        };
+        let (app, executable) = make_app("Godot.app");
+        let (_, versioned) = make_app("Godot_4.8.app");
+        let (_, mono) = make_app("Godot_mono.app");
+        make_app("Other.app");
+
+        assert_eq!(normalize_godot_override(&app), executable);
+        assert_eq!(normalize_godot_override(&executable), executable);
+        let missing = temp.path().join("Missing.app");
+        assert_eq!(normalize_godot_override(&missing), missing);
+        assert_eq!(
+            discover_macos_app_bundles_in(&[temp.path().to_owned()]),
+            vec![executable.clone(), versioned, mono]
+        );
+        assert_eq!(
+            resolve_godot_executable(Some(&app), None, None).unwrap(),
+            executable
+        );
+        assert_eq!(
+            resolve_godot_executable(None, app.to_str(), None).unwrap(),
+            executable
+        );
+        let mut config = AppConfig::default();
+        config.godot.executable = Some(app);
+        assert_eq!(
+            resolve_godot_executable(None, None, Some(&config)).unwrap(),
+            executable
+        );
+    }
 
     #[test]
     fn test_resolution_parse_valid() {
