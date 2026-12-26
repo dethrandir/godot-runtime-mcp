@@ -38,6 +38,12 @@ static void order_front_without_focus(NSWindow *window, SEL selector, id sender)
     });
 }
 
+static NSRect keep_runtime_frame(NSWindow *window, SEL selector, NSRect frame, NSScreen *screen) {
+    // The window is invisible, so the physical display's visible frame must
+    // not limit the size of the rendered viewport.
+    return frame;
+}
+
 static OSStatus block_process_type(const ProcessSerialNumber *process, ProcessApplicationTransformState state) {
     return noErr;
 }
@@ -129,6 +135,7 @@ __attribute__((constructor)) static void install_window_hooks(void) {
     original_order_front = required_method(NSWindow.class, @selector(orderFront:), NULL);
     required_method(NSWindow.class, @selector(makeKeyAndOrderFront:), (IMP)order_front_without_focus);
     required_method(NSWindow.class, @selector(makeKeyWindow), (IMP)block_activation);
+    required_method(NSWindow.class, @selector(constrainFrameRect:toScreen:), (IMP)keep_runtime_frame);
 
     const char *marker = getenv("GODOT_RUNTIME_MCP_INJECT_READY");
     if (marker != NULL && *marker != '\0') {

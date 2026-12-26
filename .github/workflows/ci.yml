@@ -92,7 +92,7 @@ jobs:
       - name: Live integration tests (no skips allowed)
         env:
           GODOT_RUNTIME_MCP_REQUIRE_INTEGRATION: "1"
-        run: cargo test --test integration_session --test integration_mcp --test integration_cli --test integration_macos -- --test-threads=1
+        run: cargo test --no-fail-fast --test integration_session --test integration_mcp --test integration_cli --test integration_macos -- --test-threads=1
       - name: Collect macOS diagnostics
         if: failure()
         shell: bash
