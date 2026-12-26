@@ -1391,7 +1391,12 @@ func _handle_screenshot(params: Dictionary) -> Dictionary:
 
 	if crop_control != null:
 		var srect: Rect2 = _control_screen_rect(crop_control)
-		var padded: Rect2 = srect.grow(float(padding_px))
+		var viewport_rect: Rect2 = root.get_visible_rect()
+		var scale_x: float = float(full_w) / maxf(viewport_rect.size.x, 1.0)
+		var scale_y: float = float(full_h) / maxf(viewport_rect.size.y, 1.0)
+		var scale: Vector2 = Vector2(scale_x, scale_y)
+		var pixel_rect: Rect2 = Rect2(srect.position * scale, srect.size * scale)
+		var padded: Rect2 = pixel_rect.grow(float(padding_px))
 		var bounds: Rect2 = Rect2(0.0, 0.0, float(full_w), float(full_h))
 		var clipped: Rect2 = padded.intersection(bounds)
 		if clipped.size.x < 1.0 or clipped.size.y < 1.0:

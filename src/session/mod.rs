@@ -1249,6 +1249,7 @@ struct IsolatedUserDirs {
     data: PathBuf,
     config: PathBuf,
     cache: PathBuf,
+    home: Option<PathBuf>,
 }
 
 fn prepare_isolated_user_dirs(session_dir: &Path) -> Result<IsolatedUserDirs> {
@@ -1259,10 +1260,20 @@ fn prepare_isolated_user_dirs(session_dir: &Path) -> Result<IsolatedUserDirs> {
     std::fs::create_dir_all(&data)?;
     std::fs::create_dir_all(&config)?;
     std::fs::create_dir_all(&cache)?;
+    #[cfg(target_os = "macos")]
+    let home = {
+        let dir = base.join("home");
+        std::fs::create_dir_all(dir.join("Library/Application Support/Godot"))?;
+        std::fs::create_dir_all(dir.join("Library/Caches/Godot"))?;
+        Some(dir)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let home = None;
     Ok(IsolatedUserDirs {
         data,
         config,
         cache,
+        home,
     })
 }
 
@@ -1346,6 +1357,10 @@ fn build_godot_command_spec(
     let mut env_vars = vec![
         ("GODOT_RUNTIME_MCP_PORT".to_string(), port.to_string()),
         ("GODOT_RUNTIME_MCP_TOKEN".to_string(), token.to_string()),
+        (
+            "GODOT_RUNTIME_MCP_PARENT_PID".into(),
+            std::process::id().to_string(),
+        ),
     ];
     if let Some(sc) = scene.map(str::trim).filter(|s| !s.is_empty()) {
         env_vars.push(("GODOT_RUNTIME_MCP_SCENE".to_string(), sc.to_string()));
@@ -1357,6 +1372,9 @@ fn build_godot_command_spec(
         env_vars.push(("XDG_DATA_HOME".to_string(), data_s.clone()));
         env_vars.push(("XDG_CONFIG_HOME".to_string(), config_s));
         env_vars.push(("XDG_CACHE_HOME".to_string(), cache_s));
+        if let Some(home) = &dirs.home {
+            env_vars.push(("HOME".into(), home.to_string_lossy().into_owned()));
+        }
         #[cfg(windows)]
         {
             env_vars.push(("APPDATA".to_string(), data_s.clone()));
@@ -1482,6 +1500,62 @@ fn parse_u32_pair(val: Option<&Value>) -> Option<[u32; 2]> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_godot_command_sets_parent_pid_and_optional_home() {
+        let spec = |dirs: Option<&IsolatedUserDirs>| {
+            build_godot_command_spec(
+                Path::new("godot"),
+                Path::new("/project"),
+                Path::new("/bridge.gd"),
+                Resolution::default(),
+                60,
+                None,
+                &[],
+                1234,
+                "token",
+                None,
+                dirs,
+            )
+        };
+        let plain = spec(None);
+        assert!(plain.env_vars.contains(&(
+            "GODOT_RUNTIME_MCP_PARENT_PID".into(),
+            std::process::id().to_string()
+        )));
+        let mut dirs = IsolatedUserDirs {
+            data: "/data".into(),
+            config: "/config".into(),
+            cache: "/cache".into(),
+            home: None,
+        };
+        let env = spec(Some(&dirs)).env_vars;
+        assert!(!env.iter().any(|(key, _)| key == "HOME"));
+        for (key, value) in [
+            ("XDG_DATA_HOME", "/data"),
+            ("XDG_CONFIG_HOME", "/config"),
+            ("XDG_CACHE_HOME", "/cache"),
+        ] {
+            assert!(env.contains(&(key.into(), value.into())));
+        }
+        dirs.home = Some("/session/home".into());
+        assert!(spec(Some(&dirs))
+            .env_vars
+            .contains(&("HOME".into(), "/session/home".into())));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_prepare_isolated_user_dirs_creates_macos_library_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = prepare_isolated_user_dirs(dir.path())
+            .unwrap()
+            .home
+            .unwrap();
+        assert_eq!(home, dir.path().join("xdg/home"));
+        assert!(home.join("Library/Application Support/Godot").is_dir());
+        assert!(home.join("Library/Caches/Godot").is_dir());
+    }
 
     #[test]
     fn test_resolve_session_in_map_handles_empty_single_and_multiple() {

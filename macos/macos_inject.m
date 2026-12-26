@@ -94,6 +94,33 @@ static void write_ready_marker(const char *marker) {
     free(temporary);
 }
 
+static dispatch_source_t parent_watchdog;
+
+static void watch_supervisor(void) {
+    const char *expected = getenv("GODOT_RUNTIME_MCP_PARENT_PID");
+    if (expected == NULL) {
+        return;
+    }
+    char *end = NULL;
+    long parent = strtol(expected, &end, 10);
+    if (end == expected || *end != '\0' || parent <= 1 || getppid() != parent) {
+        _exit(0);
+    }
+
+    // Godot's OS.is_process_running only accepts child processes on Unix.
+    // Reparenting changes getppid() even if the supervisor's PID is reused.
+    parent_watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(parent_watchdog, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+        NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(parent_watchdog, ^{
+        if (getppid() != parent) {
+            _exit(0);
+        }
+    });
+    dispatch_activate(parent_watchdog);
+}
+
 __attribute__((constructor)) static void install_window_hooks(void) {
     original_set_policy = required_method(NSApplication.class, @selector(setActivationPolicy:), (IMP)set_accessory_policy);
     required_method(NSApplication.class, @selector(activate), (IMP)block_activation);
@@ -105,6 +132,7 @@ __attribute__((constructor)) static void install_window_hooks(void) {
 
     const char *marker = getenv("GODOT_RUNTIME_MCP_INJECT_READY");
     if (marker != NULL && *marker != '\0') {
+        watch_supervisor();
         write_ready_marker(marker);
     }
 }
