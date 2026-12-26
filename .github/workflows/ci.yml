@@ -46,3 +46,63 @@ jobs:
 
       - name: Check compilation on Windows MSVC
         run: cargo check --all-targets
+
+  macos:
+    name: macOS arm64 (clippy, unit, live integration)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.os }}
+      - name: Install FFmpeg if missing
+        run: command -v ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+      - name: Download pinned Godot 4.8-stable
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "arm64"
+          cd "$RUNNER_TEMP"
+          version=4.8-stable
+          base="https://github.com/godotengine/godot/releases/download/$version"
+          asset="Godot_v${version}_macos.arm64.zip"
+          if ! curl -fsSL --retry 3 -o "$asset" "$base/$asset"; then
+            asset="Godot_v${version}_macos.universal.zip"
+            curl -fsSL --retry 3 -o "$asset" "$base/$asset"
+          fi
+          curl -fsSL --retry 3 -o SHA512-SUMS.txt "$base/SHA512-SUMS.txt"
+          awk -v file="$asset" '$2 == file || $2 == "*" file' SHA512-SUMS.txt | shasum -a 512 -c -
+          unzip -q "$asset" -d godot
+          exe="$RUNNER_TEMP/godot/Godot.app/Contents/MacOS/Godot"
+          test -x "$exe"
+          "$exe" --version
+          echo "GODOT_RUNTIME_MCP_GODOT=$exe" >> "$GITHUB_ENV"
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --lib
+      - name: Live integration tests (no skips allowed)
+        env:
+          GODOT_RUNTIME_MCP_REQUIRE_INTEGRATION: "1"
+        run: cargo test --test integration_session --test integration_mcp --test integration_cli --test integration_macos -- --test-threads=1
+      - name: Collect macOS diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/macos-diag"
+          { launchctl managername || true; sw_vers || true; lsappinfo front || true; pgrep -lf Godot || true; } > "$RUNNER_TEMP/macos-diag/env.txt" 2>&1
+          echo "$GODOT_RUNTIME_MCP_GODOT" >> "$RUNNER_TEMP/macos-diag/env.txt"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: macos-diag-${{ matrix.os }}
+          path: ${{ runner.temp }}/macos-diag
+          if-no-files-found: warn

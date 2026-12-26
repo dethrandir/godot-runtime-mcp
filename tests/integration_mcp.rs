@@ -1,9 +1,12 @@
+mod common;
+
+use common::{
+    bin_path, fixture_project_path, require_ffmpeg, require_live_environment, McpTestClient,
+};
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use base64::Engine;
 use serde_json::{json, Value};
@@ -33,156 +36,6 @@ const EXPECTED_TOOLS: [&str; 22] = [
     "godot_get_property",
     "godot_call",
 ];
-
-fn fixture_project_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("sample_ui")
-}
-
-fn binary_in_path(name: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
-}
-
-fn has_godot_available() -> bool {
-    godot_runtime_mcp::resolve_godot_executable(
-        None,
-        std::env::var("GODOT_RUNTIME_MCP_GODOT").ok().as_deref(),
-        None,
-    )
-    .is_ok()
-}
-
-struct McpTestClient {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    rx: mpsc::Receiver<String>,
-    _config_dir: TempDir,
-}
-
-impl McpTestClient {
-    fn spawn() -> Self {
-        let config_dir = TempDir::new().expect("create temp config dir");
-        let bin = env!("CARGO_BIN_EXE_godot-runtime-mcp");
-        let mut child = Command::new(bin)
-            .arg("serve")
-            .env("XDG_CONFIG_HOME", config_dir.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn godot-runtime-mcp serve");
-
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout: ChildStdout = child.stdout.take().expect("piped stdout");
-        let (tx, rx) = mpsc::channel();
-
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(l) => {
-                        if tx.send(l).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-
-        Self {
-            child,
-            stdin: Some(stdin),
-            rx,
-            _config_dir: config_dir,
-        }
-    }
-
-    fn send_raw(&mut self, line: &str) {
-        let stdin = self.stdin.as_mut().expect("stdin still open");
-        writeln!(stdin, "{line}").expect("write line to stdin");
-        stdin.flush().expect("flush stdin");
-    }
-
-    fn send_json(&mut self, msg: &Value) {
-        let serialized = serde_json::to_string(msg).expect("serialize JSON-RPC message");
-        self.send_raw(&serialized);
-    }
-
-    fn recv_json(&self, timeout: Duration) -> Value {
-        let line = self
-            .rx
-            .recv_timeout(timeout)
-            .expect("expected JSON-RPC response on stdout before timeout");
-        serde_json::from_str(&line).unwrap_or_else(|e| {
-            panic!("stdout line was not valid JSON-RPC ({e}): {line:?}");
-        })
-    }
-
-    fn drop_stdin(&mut self) {
-        drop(self.stdin.take());
-    }
-
-    fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
-        let deadline = Instant::now() + timeout;
-        loop {
-            match self.child.try_wait().expect("try_wait child") {
-                Some(status) => return status,
-                None => {
-                    if Instant::now() >= deadline {
-                        let _ = self.child.kill();
-                        panic!("serve process did not exit within {timeout:?}");
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-            }
-        }
-    }
-}
-
-impl Drop for McpTestClient {
-    fn drop(&mut self) {
-        drop(self.stdin.take());
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-#[cfg(unix)]
-fn assert_pid_dead(pid: u32) {
-    let raw_pid = pid as i32;
-    assert!(raw_pid > 0, "expected positive pid");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        // Safety: signal 0 probes process existence without sending a signal.
-        let pid_rc = unsafe { libc::kill(raw_pid, 0) };
-        let pid_err = std::io::Error::last_os_error().raw_os_error();
-        // Safety: signal 0 probes process group existence without sending a signal.
-        let pgid_rc = unsafe { libc::kill(-raw_pid, 0) };
-        let pgid_err = std::io::Error::last_os_error().raw_os_error();
-
-        if pid_rc == -1
-            && pid_err == Some(libc::ESRCH)
-            && pgid_rc == -1
-            && pgid_err == Some(libc::ESRCH)
-        {
-            return;
-        }
-        if Instant::now() >= deadline {
-            panic!(
-                "Godot process/group {raw_pid} still alive (pid_rc={pid_rc}, pid_err={pid_err:?}, pgid_rc={pgid_rc}, pgid_err={pgid_err:?})"
-            );
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-}
 
 #[test]
 fn test_mcp_initialize_and_list_all_22_tools() {
@@ -366,9 +219,9 @@ fn test_mcp_serve_rejects_malformed_config_on_stderr() {
     std::fs::create_dir_all(&cfg_subdir).expect("create config dir");
     std::fs::write(cfg_subdir.join("config.toml"), "not = [valid toml").expect("write bad toml");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_godot-runtime-mcp"))
-        .arg("serve")
-        .env("XDG_CONFIG_HOME", config_dir.path())
+    let output = Command::new(bin_path())
+        .args(["serve", "--config"])
+        .arg(cfg_subdir.join("config.toml"))
         .stdin(Stdio::null())
         .output()
         .expect("run serve with malformed config");
@@ -388,12 +241,7 @@ fn test_mcp_serve_rejects_malformed_config_on_stderr() {
 
 #[test]
 fn test_mcp_launch_screenshot_and_eof_cleanup() {
-    if !has_godot_available() {
-        eprintln!("skipping live MCP test: no Godot 4 executable found");
-        return;
-    }
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping live MCP test: neither weston nor Xvfb found in PATH");
+    if !require_live_environment("test_mcp_launch_screenshot_and_eof_cleanup") {
         return;
     }
 
@@ -528,17 +376,14 @@ fn test_mcp_launch_screenshot_and_eof_cleanup() {
     );
 
     #[cfg(unix)]
-    assert_pid_dead(pid);
+    common::assert_pid_dead(pid, Duration::from_secs(3));
 }
 
 #[tokio::test]
 async fn test_mcp_wait_until_timeout_exceeding_command_timeout_preserves_session() {
-    if !has_godot_available() {
-        eprintln!("skipping live wait_until test: no Godot 4 executable found");
-        return;
-    }
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping live wait_until test: neither weston nor Xvfb found in PATH");
+    if !require_live_environment(
+        "test_mcp_wait_until_timeout_exceeding_command_timeout_preserves_session",
+    ) {
         return;
     }
 
@@ -631,14 +476,7 @@ fn parse_tool_json(out: &godot_runtime_mcp::mcp::ToolCallOutput) -> Value {
 
 #[tokio::test]
 async fn test_mcp_hover_ui_tree_filters_and_property_equals() {
-    if !has_godot_available() {
-        eprintln!("skipping live hover/ui_tree/property_equals test: no Godot 4 executable found");
-        return;
-    }
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!(
-            "skipping live hover/ui_tree/property_equals test: neither weston nor Xvfb found in PATH"
-        );
+    if !require_live_environment("test_mcp_hover_ui_tree_filters_and_property_equals") {
         return;
     }
 
@@ -893,12 +731,7 @@ async fn test_mcp_hover_ui_tree_filters_and_property_equals() {
 
 #[tokio::test]
 async fn test_mcp_resize_updates_session_and_screenshot_dimensions() {
-    if !has_godot_available() {
-        eprintln!("skipping live resize test: no Godot 4 executable found");
-        return;
-    }
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping live resize test: neither weston nor Xvfb found in PATH");
+    if !require_live_environment("test_mcp_resize_updates_session_and_screenshot_dimensions") {
         return;
     }
 
@@ -1017,12 +850,7 @@ async fn test_mcp_resize_updates_session_and_screenshot_dimensions() {
 
 #[tokio::test]
 async fn test_mcp_get_metrics_samples_live_frames() {
-    if !has_godot_available() {
-        eprintln!("skipping live metrics test: no Godot 4 executable found");
-        return;
-    }
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping live metrics test: neither weston nor Xvfb found in PATH");
+    if !require_live_environment("test_mcp_get_metrics_samples_live_frames") {
         return;
     }
 
@@ -1174,12 +1002,7 @@ fn collect_scene_nodes_matching<'a>(
 
 #[tokio::test]
 async fn test_mcp_scene_tree_and_inspect_3d_restores_camera_and_ui() {
-    if !has_godot_available() {
-        eprintln!("skipping live 3D inspect test: no Godot 4 executable found");
-        return;
-    }
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping live 3D inspect test: neither weston nor Xvfb found in PATH");
+    if !require_live_environment("test_mcp_scene_tree_and_inspect_3d_restores_camera_and_ui") {
         return;
     }
 
@@ -1364,16 +1187,9 @@ async fn test_mcp_scene_tree_and_inspect_3d_restores_camera_and_ui() {
 
 #[tokio::test]
 async fn test_mcp_record_video_creates_playable_mp4_and_cleans_raw() {
-    if !has_godot_available() {
-        eprintln!("skipping live record_video test: no Godot 4 executable found");
-        return;
-    }
-    if !binary_in_path("ffmpeg") {
-        eprintln!("skipping live record_video test: ffmpeg not found in PATH");
-        return;
-    }
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping live record_video test: neither weston nor Xvfb found in PATH");
+    if !require_live_environment("test_mcp_record_video_creates_playable_mp4_and_cleans_raw")
+        || !require_ffmpeg("test_mcp_record_video_creates_playable_mp4_and_cleans_raw")
+    {
         return;
     }
 

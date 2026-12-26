@@ -1,29 +1,11 @@
-use std::path::PathBuf;
+mod common;
+
+use common::{bin_path, host_godot_executable, require_live_environment};
 use std::process::Command;
 
-use godot_runtime_mcp::{load_config, resolve_godot_executable, setup::known_agents};
+use godot_runtime_mcp::{load_config, setup::known_agents};
 use serde_json::Value;
 use tempfile::TempDir;
-
-fn bin_path() -> &'static str {
-    env!("CARGO_BIN_EXE_godot-runtime-mcp")
-}
-
-fn binary_in_path(name: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
-}
-
-fn host_godot_executable() -> Option<PathBuf> {
-    resolve_godot_executable(
-        None,
-        std::env::var("GODOT_RUNTIME_MCP_GODOT").ok().as_deref(),
-        None,
-    )
-    .ok()
-}
 
 #[test]
 fn test_cli_doctor_json_and_probe() {
@@ -46,14 +28,10 @@ fn test_cli_doctor_json_and_probe() {
         serde_json::from_slice(&skip_out.stdout).expect("doctor --skip-probe stdout must be JSON");
     assert_eq!(skip_json["probe_skipped"], Value::Bool(true));
 
-    let Some(godot_exe) = host_godot_executable() else {
-        eprintln!("skipping live doctor/probe CLI check: no Godot 4 executable found");
-        return;
-    };
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping live doctor/probe CLI check: neither weston nor Xvfb found in PATH");
+    if !require_live_environment("test_cli_doctor_json_and_probe") {
         return;
     }
+    let godot_exe = host_godot_executable().unwrap();
 
     let doc_out = Command::new(bin_path())
         .args(["doctor", "--json", "--config"])
@@ -71,7 +49,17 @@ fn test_cli_doctor_json_and_probe() {
 
     let doc_json: Value =
         serde_json::from_slice(&doc_out.stdout).expect("doctor --json stdout must be valid JSON");
-    assert_eq!(doc_json["healthy"], Value::Bool(true));
+    assert_eq!(doc_json["healthy"], Value::Bool(true), "{doc_json:#}");
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(skip_json["macos"]["backend"], "macos-native");
+        assert_eq!(doc_json["macos"]["backend"], "macos-native");
+        assert_eq!(doc_json["macos"]["gui_session"], "Aqua");
+        assert_eq!(doc_json["macos"]["arch"], "aarch64");
+        assert!(!doc_json["macos"]["os_version"].as_str().unwrap().is_empty());
+    }
+    #[cfg(target_os = "linux")]
+    assert!(doc_json.get("macos").is_none());
     assert_eq!(
         doc_json["probe"]["recommended"]["success"],
         Value::Bool(true),
@@ -104,14 +92,10 @@ fn test_cli_doctor_json_and_probe() {
 
 #[test]
 fn test_cli_probe_all_json_runs_matrix() {
-    let Some(godot_exe) = host_godot_executable() else {
-        eprintln!("skipping live probe --all check: no Godot 4 executable found");
-        return;
-    };
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping live probe --all check: neither weston nor Xvfb found in PATH");
+    if !require_live_environment("test_cli_probe_all_json_runs_matrix") {
         return;
     }
+    let godot_exe = host_godot_executable().unwrap();
 
     let xdg_tmp = TempDir::new().unwrap();
     let out = Command::new(bin_path())
@@ -128,11 +112,20 @@ fn test_cli_probe_all_json_runs_matrix() {
     let report: Value =
         serde_json::from_slice(&out.stdout).expect("probe --all --json must emit valid JSON");
     let results = report["results"].as_array().expect("results array");
+    #[cfg(target_os = "linux")]
     assert!(
         results.len() >= 4,
         "expected full matrix results (>= 4), got {}",
         results.len()
     );
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(results.len(), 2);
+        for (result, renderer) in results.iter().zip(["metal", "opengl3"]) {
+            assert_eq!(result["backend"], "macos-native");
+            assert_eq!(result["renderer"], renderer);
+        }
+    }
     assert!(
         results.iter().any(|r| r["success"] == Value::Bool(true)),
         "expected at least one successful candidate in matrix: {report:#}"
@@ -284,14 +277,10 @@ fn test_cli_setup_list_dry_run_install_and_uninstall_isolated_home() {
 
 #[test]
 fn test_cli_init_non_interactive_skip_setup_writes_temp_config() {
-    let Some(godot_exe) = host_godot_executable() else {
-        eprintln!("skipping live init check: no Godot 4 executable found");
-        return;
-    };
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping live init check: neither weston nor Xvfb found in PATH");
+    if !require_live_environment("test_cli_init_non_interactive_skip_setup_writes_temp_config") {
         return;
     }
+    let godot_exe = host_godot_executable().unwrap();
 
     let fake_home = TempDir::new().unwrap();
     let cfg_path = fake_home.path().join("custom").join("config.toml");

@@ -1,37 +1,24 @@
-use std::path::{Path, PathBuf};
+mod common;
+
+#[cfg(target_os = "linux")]
+use common::{assert_valid_non_black_png, binary_in_path, require_or_skip};
+use common::{fixture_project_path, require_live_environment};
+use std::path::Path;
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
 use godot_runtime_mcp::config::{
-    AppConfig, BackendKind, DisplayConfig, GodotConfig, RendererMode, Resolution, SessionConfig,
+    AppConfig, BackendKind, DisplayConfig, GodotConfig, SessionConfig,
 };
+use godot_runtime_mcp::config::{RendererMode, Resolution};
 use godot_runtime_mcp::session::{LaunchOptions, SessionManager};
 use godot_runtime_mcp::McpError;
-use serde_json::{json, Value};
+use serde_json::json;
+#[cfg(target_os = "linux")]
+use serde_json::Value;
 use tempfile::TempDir;
 
-fn fixture_project_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("fixtures")
-        .join("sample_ui")
-}
-
-fn binary_in_path(name: &str) -> bool {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path_var).any(|dir| dir.join(name).is_file())
-}
-
-fn has_godot_available() -> bool {
-    godot_runtime_mcp::resolve_godot_executable(
-        None,
-        std::env::var("GODOT_RUNTIME_MCP_GODOT").ok().as_deref(),
-        None,
-    )
-    .is_ok()
-}
-
+#[cfg(target_os = "linux")]
 fn tree_contains_name(node: &Value, target_name: &str) -> bool {
     if node.get("name").and_then(Value::as_str) == Some(target_name) {
         return true;
@@ -44,42 +31,7 @@ fn tree_contains_name(node: &Value, target_name: &str) -> bool {
     false
 }
 
-fn assert_valid_non_black_png(path: &Path, expected_dims: Option<(u32, u32)>) -> (u32, u32) {
-    let file = std::fs::File::open(path).expect("screenshot PNG should exist");
-    let decoder = png::Decoder::new(file);
-    let mut reader = decoder.read_info().expect("valid PNG header");
-    let mut buf = vec![0; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf).expect("valid PNG frame");
-
-    if let Some((ew, eh)) = expected_dims {
-        assert_eq!(
-            (info.width, info.height),
-            (ew, eh),
-            "unexpected PNG dimensions for {}",
-            path.display()
-        );
-    } else {
-        assert!(info.width > 0 && info.height > 0);
-    }
-
-    let bytes = &buf[..info.buffer_size()];
-    let bpp = match info.color_type {
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        png::ColorType::Grayscale => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        other => panic!("unexpected PNG color type: {other:?}"),
-    };
-    let has_non_black = bytes.chunks_exact(bpp).any(|px| match bpp {
-        1 | 2 => px[0] > 0,
-        3 | 4 => px[0] > 0 || px[1] > 0 || px[2] > 0,
-        _ => false,
-    });
-    assert!(has_non_black, "PNG {} was completely black", path.display());
-    (info.width, info.height)
-}
-
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn assert_pgid_gone(pgid: u32) {
     let pgid = pgid as i32;
     assert!(pgid > 0, "expected positive pid/pgid");
@@ -99,12 +51,9 @@ fn assert_pgid_gone(pgid: u32) {
 
 #[tokio::test]
 async fn test_startup_crash_under_auto_renderer_fails_fast_without_cascading() {
-    if !has_godot_available() {
-        eprintln!("skipping live test: no Godot 4 executable found");
-        return;
-    }
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping live test: neither weston nor Xvfb found in PATH");
+    if !require_live_environment(
+        "test_startup_crash_under_auto_renderer_fails_fast_without_cascading",
+    ) {
         return;
     }
 
@@ -147,6 +96,7 @@ async fn test_startup_crash_under_auto_renderer_fails_fast_without_cascading() {
     assert!(manager.list_sessions().await.is_empty());
 }
 
+#[cfg(target_os = "linux")]
 async fn run_full_e2e_flow(backend_kind: BackendKind, renderer: RendererMode) {
     let config = AppConfig {
         godot: GodotConfig::default(),
@@ -590,10 +540,10 @@ async fn run_full_e2e_flow(backend_kind: BackendKind, renderer: RendererMode) {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_e2e_fixture_weston_and_xvfb() {
-    if !has_godot_available() {
-        eprintln!("skipping E2E fixture test: no Godot 4 executable found");
+    if !require_live_environment("test_e2e_fixture_weston_and_xvfb") {
         return;
     }
 
@@ -601,24 +551,19 @@ async fn test_e2e_fixture_weston_and_xvfb() {
         // Test LinuxWestonGl with RendererMode::Auto (exercises dual-GPU Vulkan / GL fallback smoothly).
         run_full_e2e_flow(BackendKind::LinuxWestonGl, RendererMode::Auto).await;
     } else {
-        eprintln!("skipping LinuxWestonGl E2E run: `weston` not found in PATH");
+        require_or_skip("LinuxWestonGl E2E run: weston missing");
     }
 
     if binary_in_path("Xvfb") {
         run_full_e2e_flow(BackendKind::LinuxXvfb, RendererMode::SoftwareGl).await;
     } else {
-        eprintln!("skipping LinuxXvfb E2E run: `Xvfb` not found in PATH");
+        require_or_skip("LinuxXvfb E2E run: Xvfb missing");
     }
 }
 
 #[tokio::test]
 async fn test_auto_import_false_warns_when_dot_godot_missing() {
-    if !has_godot_available() {
-        eprintln!("skipping test: no Godot 4 executable found");
-        return;
-    }
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping test: neither weston nor Xvfb found in PATH");
+    if !require_live_environment("test_auto_import_false_warns_when_dot_godot_missing") {
         return;
     }
 
@@ -651,12 +596,9 @@ async fn test_auto_import_false_warns_when_dot_godot_missing() {
 
 #[tokio::test]
 async fn test_canvas_items_stretch_scales_screen_rect_and_clicks_accurately() {
-    if !has_godot_available() {
-        eprintln!("skipping stretched-coordinate test: no Godot 4 executable found");
-        return;
-    }
-    if !binary_in_path("weston") && !binary_in_path("Xvfb") {
-        eprintln!("skipping stretched-coordinate test: neither weston nor Xvfb found in PATH");
+    if !require_live_environment(
+        "test_canvas_items_stretch_scales_screen_rect_and_clicks_accurately",
+    ) {
         return;
     }
 
