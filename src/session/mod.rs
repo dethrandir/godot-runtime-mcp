@@ -289,17 +289,6 @@ impl SessionManager {
             self.config.as_ref(),
         )?;
 
-        let mut launch_warnings = Vec::new();
-        let launch_timeout_ms = resolve_launch_timeout_ms(&opts, self.config.as_ref());
-        ensure_import_cache(
-            &project_path,
-            &godot_executable,
-            opts.auto_import,
-            Duration::from_millis(launch_timeout_ms.max(DEFAULT_LAUNCH_TIMEOUT_MS)),
-            &mut launch_warnings,
-        )
-        .await?;
-
         let session_id = format!("sess-{:08x}", rand::random::<u32>());
         let session_dir = SessionTempDir::create(&format!("godot-runtime-mcp-{session_id}-"))?;
 
@@ -314,6 +303,18 @@ impl SessionManager {
         } else {
             None
         };
+
+        let mut launch_warnings = Vec::new();
+        let launch_timeout_ms = resolve_launch_timeout_ms(&opts, self.config.as_ref());
+        ensure_import_cache(
+            &project_path,
+            &godot_executable,
+            opts.auto_import,
+            Duration::from_millis(launch_timeout_ms.max(DEFAULT_LAUNCH_TIMEOUT_MS)),
+            xdg_dirs.as_ref().and_then(|dirs| dirs.home.as_deref()),
+            &mut launch_warnings,
+        )
+        .await?;
 
         let preferred_backend = self
             .config
@@ -1161,6 +1162,7 @@ async fn ensure_import_cache(
     godot_executable: &Path,
     auto_import: bool,
     timeout: Duration,
+    isolated_home: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
     let dot_godot = project_path.join(".godot");
@@ -1209,6 +1211,10 @@ async fn ensure_import_cache(
         .stderr(Stdio::piped());
     for var in host_display_env_remove() {
         cmd.env_remove(var);
+    }
+
+    if let Some(home) = isolated_home {
+        cmd.env("HOME", home);
     }
 
     let mut child = ManagedChild::spawn_isolated(cmd)?;

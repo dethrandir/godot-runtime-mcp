@@ -231,11 +231,17 @@ fn test_macos_zero_focus_cursor_and_window_disruption() {
             &mut client,
             5,
             "godot_type",
-            json!({"node_path": input, "text": "focus test"}),
+            json!({"node_path": input, "text": "abcdef"}),
+        );
+        call(
+            &mut client,
+            6,
+            "godot_type",
+            json!({"node_path": input, "text": "focus test", "clear_first": true}),
         );
         let typed = call(
             &mut client,
-            6,
+            10,
             "godot_get_property",
             json!({"node_path": input, "property": "text"}),
         );
@@ -335,7 +341,7 @@ async fn test_macos_injection_failure_aborts_launch_without_window() {
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 30\n",
+            "#!/bin/sh\n[ \"$1\" = --headless ] || exit 99\necho $$ > '{}'\nexec /bin/sleep 30\n",
             pidfile.display()
         ),
     )

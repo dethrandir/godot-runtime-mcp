@@ -641,7 +641,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "node_path": { "type": "string" },
                     "clear_first": {
                         "type": "boolean",
-                        "description": "Send Ctrl+A and Backspace before typing (default false)."
+                        "description": "Select all with Command+A on macOS or Ctrl+A on other platforms, then press Backspace (default false)."
                     },
                     "submit": {
                         "type": "boolean",

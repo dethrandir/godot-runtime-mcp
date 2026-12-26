@@ -1949,7 +1949,8 @@ func _handle_type(params: Dictionary) -> Dictionary:
 			return click_res
 
 	if clear_first:
-		await _send_key_press(KEY_A, 0, ["ctrl"])
+		var select_all_modifier: String = "meta" if OS.get_name() == "macOS" else "ctrl"
+		await _send_key_press(KEY_A, 0, [select_all_modifier])
 		await _send_key_press(KEY_BACKSPACE, 0, [])
 
 	for i in range(text.length()):

@@ -90,6 +90,50 @@ impl DisplayBackend for MacosNativeBackend {
         cmd: &GodotCommandSpec,
         ctx: &DisplayLaunchContext,
     ) -> Result<ManagedChild> {
+        // First invoke the same executable in Godot's headless version mode.
+        // A binary that strips DYLD_INSERT_LIBRARIES fails here before a GUI launch.
+        let mut preflight_cmd = cmd.clone();
+        preflight_cmd.args = vec!["--headless".into(), "--version".into()];
+        let mut preflight_ctx = ctx.clone();
+        preflight_ctx.godot_args.clear();
+        let mut preflight = self
+            .spawn_with_ready_marker(&preflight_cmd, &preflight_ctx)
+            .await?;
+        let status = tokio::time::timeout(self.inject_ready_timeout, preflight.wait()).await;
+        if !matches!(status, Ok(Ok(status)) if status.success()) {
+            let _ = preflight.terminate_group(Duration::from_secs(1)).await;
+            return Err(McpError::DisplayBackend(format!(
+                "macOS injection preflight (--headless --version) failed: {status:?}. Use the official Godot.app 4.8-stable."
+            )));
+        }
+
+        self.spawn_with_ready_marker(cmd, ctx).await
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.session_dir.is_some()
+    }
+
+    fn stderr_tail(&self) -> String {
+        String::new()
+    }
+
+    async fn stop(&mut self) -> Result<()> {
+        if let Some(dir) = self.session_dir.take() {
+            let marker = remove_if_present(&dir.join(READY_MARKER));
+            let dylib = remove_if_present(&dir.join(DYLIB_NAME));
+            marker.and(dylib)?;
+        }
+        Ok(())
+    }
+}
+
+impl MacosNativeBackend {
+    async fn spawn_with_ready_marker(
+        &self,
+        cmd: &GodotCommandSpec,
+        ctx: &DisplayLaunchContext,
+    ) -> Result<ManagedChild> {
         let marker = self
             .session_dir
             .as_ref()
@@ -128,23 +172,6 @@ impl DisplayBackend for MacosNativeBackend {
             "macOS injection handshake failed for PID {pid:?} at {}: {reason}. Use the official Godot.app 4.8-stable with its original entitlements.",
             marker.display()
         )))
-    }
-
-    fn is_alive(&mut self) -> bool {
-        self.session_dir.is_some()
-    }
-
-    fn stderr_tail(&self) -> String {
-        String::new()
-    }
-
-    async fn stop(&mut self) -> Result<()> {
-        if let Some(dir) = self.session_dir.take() {
-            let marker = remove_if_present(&dir.join(READY_MARKER));
-            let dylib = remove_if_present(&dir.join(DYLIB_NAME));
-            marker.and(dylib)?;
-        }
-        Ok(())
     }
 }
 
@@ -205,7 +232,10 @@ mod tests {
         // so it can record the PID of the process group the backend must reap.
         let mut context = context;
         context.godot_args = vec!["-c".into(), "echo $$ > child_pid; exec /bin/sleep 5".into()];
-        let error = backend.spawn_godot(&command, &context).await.unwrap_err();
+        let error = backend
+            .spawn_with_ready_marker(&command, &context)
+            .await
+            .unwrap_err();
         assert!(
             error
                 .to_string()

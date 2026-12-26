@@ -164,7 +164,7 @@ godot-runtime-mcp (Rust)
 ```
 
 - **Zero project modification:** `bridge/mcp_bridge.gd` is compiled into the Rust binary via `include_str!` and materialized into a per-session temp directory at launch. Target Godot projects never need plugin files or edits.
-- **Process-group isolation** uses `setsid` on Linux and macOS. On Linux, `PR_SET_PDEATHSIG` protects against orphaned processes. On macOS, the native window helper monitors the supervisor PID and exits if the supervisor dies. The server checks a PID marker on every macOS launch before accepting a bridge connection.
+- **Process-group isolation** uses `setsid` on Linux and macOS. On Linux, `PR_SET_PDEATHSIG` protects against orphaned processes. On macOS, the native window helper monitors the supervisor PID and exits if the supervisor dies. The server checks that the embedded library loads during a headless preflight and confirms the same PID handshake on the actual launch before accepting a bridge connection.
 
 ## Platform & Renderer Matrix
 
