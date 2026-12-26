@@ -2,7 +2,6 @@
 
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -335,24 +334,28 @@ async fn test_macos_failed_preflight_aborts_before_window_launch() {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
-    let script = temp.path().join("fake-godot.sh");
-    let pidfile = temp.path().join("pid");
-    // The fake command stalls during preflight even if dyld loads the library.
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\n[ \"$1\" = --headless ] || exit 99\necho $$ > '{}'\nexec /bin/sleep 30\n",
-            pidfile.display()
-        ),
+    let executable = temp.path().join("fake-godot");
+    let pidfile = temp.path().join("preflight.pid");
+    // Build a native executable so system-shell dyld policies cannot end
+    // preflight before the fixture starts and records its process ID.
+    let status = Command::new("cc")
+        .arg(fixture("macos_stalled_godot.c"))
+        .arg("-o")
+        .arg(&executable)
+        .status()
+        .expect("compile stalled preflight fixture");
+    assert!(status.success(), "compile stalled preflight fixture");
+    std::fs::copy(
+        fixture("macos_user_dir/project.godot"),
+        temp.path().join("project.godot"),
     )
     .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let manager = SessionManager::new(None);
     let err = manager
         .launch(LaunchOptions {
-            project_path: fixture_project_path(),
-            godot_executable: Some(script),
+            project_path: temp.path().to_owned(),
+            godot_executable: Some(executable),
             renderer: RendererMode::Metal,
             auto_import: false,
             launch_timeout_ms: 15_000,
@@ -361,7 +364,9 @@ async fn test_macos_failed_preflight_aborts_before_window_launch() {
         .await
         .expect_err("failed preflight must abort launch");
     let pid = std::fs::read_to_string(pidfile)
-        .unwrap()
+        .unwrap_or_else(|file_err| {
+            panic!("preflight PID unavailable: {file_err}; launch error: {err}")
+        })
         .trim()
         .parse::<u32>()
         .unwrap();
