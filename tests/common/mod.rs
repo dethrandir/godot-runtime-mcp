@@ -132,6 +132,25 @@ pub fn assert_valid_non_black_png(path: &Path, expected_dims: Option<(u32, u32)>
     (info.width, info.height)
 }
 
+pub fn serve_command(home: &Path) -> Command {
+    let mut command = Command::new(bin_path());
+    command
+        .arg("serve")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("APPDATA", home);
+    command
+}
+
+pub fn test_serve_config_path(home: &Path) -> PathBuf {
+    let config_dir = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        home.to_owned()
+    };
+    config_dir.join("godot-runtime-mcp/config.toml")
+}
+
 pub struct McpTestClient {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -142,10 +161,7 @@ pub struct McpTestClient {
 impl McpTestClient {
     pub fn spawn() -> Self {
         let config_dir = TempDir::new().expect("create temp config dir");
-        let mut child = Command::new(bin_path())
-            .arg("serve")
-            .arg("--config")
-            .arg(config_dir.path().join("config.toml"))
+        let mut child = serve_command(config_dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

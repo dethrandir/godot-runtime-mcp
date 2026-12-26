@@ -1,11 +1,9 @@
 mod common;
 
-use common::{
-    bin_path, fixture_project_path, require_ffmpeg, require_live_environment, McpTestClient,
-};
+use common::{fixture_project_path, require_ffmpeg, require_live_environment, McpTestClient};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use base64::Engine;
@@ -215,13 +213,11 @@ fn test_mcp_error_reporting_and_protocol_edge_cases() {
 #[test]
 fn test_mcp_serve_rejects_malformed_config_on_stderr() {
     let config_dir = TempDir::new().expect("temp dir");
-    let cfg_subdir = config_dir.path().join("godot-runtime-mcp");
-    std::fs::create_dir_all(&cfg_subdir).expect("create config dir");
-    std::fs::write(cfg_subdir.join("config.toml"), "not = [valid toml").expect("write bad toml");
+    let config = common::test_serve_config_path(config_dir.path());
+    std::fs::create_dir_all(config.parent().unwrap()).expect("create config dir");
+    std::fs::write(config, "not = [valid toml").expect("write bad toml");
 
-    let output = Command::new(bin_path())
-        .args(["serve", "--config"])
-        .arg(cfg_subdir.join("config.toml"))
+    let output = common::serve_command(config_dir.path())
         .stdin(Stdio::null())
         .output()
         .expect("run serve with malformed config");
