@@ -1,6 +1,6 @@
 ---
 name: godot-runtime-mcp
-description: Run, inspect, and drive live Godot 4 scenes inside an isolated virtual display via godot-runtime-mcp instead of launching desktop windows or writing temporary GDScript probes.
+description: Run, inspect, and drive live Godot 4 scenes in an isolated runtime session via godot-runtime-mcp instead of launching desktop windows or writing temporary GDScript probes.
 ---
 
 # Godot Runtime Verification with `godot-runtime-mcp`
@@ -9,7 +9,7 @@ Use the `godot-runtime-mcp` MCP tools whenever you need to launch a Godot 4 proj
 
 ## Core Rules
 
-1. **Never launch desktop Godot windows or write throwaway `/tmp/*.gd` test scripts** when `godot-runtime-mcp` tools are available. Virtual display sessions (`linux-weston-gl` / `linux-xvfb`) run with zero focus steal and clean up automatically.
+1. **Never launch desktop Godot windows or write throwaway `/tmp/*.gd` test scripts** when `godot-runtime-mcp` tools are available. Sessions use `linux-weston-gl` or `linux-xvfb` on Linux and `macos-native` on macOS, with zero focus steal and automatic cleanup.
 2. **Inspect structure before pixels.** Call `godot_get_ui_tree` / `godot_get_scene_tree` and `godot_audit_layout` before taking screenshots so you know node paths, transforms/AABBs, and deterministic layout defects up front.
 3. **Prefer targeted captures & clean hover state.** Pass `node_path` (with `padding_px`) to `godot_screenshot` for UI widgets; use `godot_inspect_3d` for close-up 3D mesh/material/lighting inspection; call `godot_hover` with `park: true` before clean screenshots if a hovered control would alter visuals.
 4. **Always use deterministic waits.** Use `godot_wait_until` (`node_exists`, `node_visible`, `node_hidden`, `text_contains`, `layout_stable`, `frames`, `property_equals`) instead of arbitrary sleeps.
@@ -30,7 +30,9 @@ Use the `godot-runtime-mcp` MCP tools whenever you need to launch a Godot 4 proj
      "isolated_user_dir": true
    }
    ```
-   Optional launch parameters: `locale`, `renderer` (`auto`, `vulkan`, `opengl3`, `software_vulkan`, `software_gl`), `gpu_index`, `godot_executable`, `auto_import`, `extra_args`, `launch_timeout_ms`.
+   Optional launch parameters: `locale`, `renderer` (`auto`, `metal`, `vulkan`, `opengl3`, `software_vulkan`, `software_gl`), `gpu_index`, `godot_executable`, `auto_import`, `extra_args`, `launch_timeout_ms`.
+
+   On macOS, use the official Godot.app 4.8-stable in an Aqua login session on Apple Silicon with macOS 15 or later. The `macos-native` backend accepts `auto` (Metal, then OpenGL3), `metal`, and `opengl3`.
 
 2. **Inspect Trees, Audit Layout & Sample Telemetry**
    - `godot_get_ui_tree`: set `only_visible: true` (default) and `interactive_only: true` for clickable targets; narrow large trees with `root_path`, `max_depth` (default `12`), `text_filter`, `name_filter`, and `max_nodes` (returns `truncated: true` when capped).

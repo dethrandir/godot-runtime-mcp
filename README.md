@@ -1,12 +1,13 @@
 # godot-runtime-mcp
 
-Zero-focus-steal virtual-display supervisor and [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for Godot 4 runtime automation.
+Zero-focus-steal Godot runtime supervisor and [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server for Godot 4 runtime automation.
 
-`godot-runtime-mcp` lets AI coding agents launch real Godot 4 scenes in an isolated headless Wayland (Weston) or Xvfb display, inspect live `Control` UI and 3D scene trees, run deterministic layout audits, resize viewports live, sample frame-time/rendering metrics, drive mouse/hover/keyboard input through Godot's `Input` pipeline, capture frame-accurate screenshots, 3D orbit views, and FFmpeg video clips, and stream incremental logs — without opening desktop windows or stealing focus.
+`godot-runtime-mcp` lets AI coding agents launch real Godot 4 scenes through isolated Weston or Xvfb displays on Linux or non-activating native windows on Apple Silicon macOS, inspect live `Control` UI and 3D scene trees, run deterministic layout audits, resize viewports live, sample frame-time/rendering metrics, drive mouse/hover/keyboard input through Godot's `Input` pipeline, capture frame-accurate screenshots, 3D orbit views, and FFmpeg video clips, and stream incremental logs — without opening desktop windows or stealing focus.
 
 ## Features
 
-- **Zero focus steal:** Spawns Godot inside an isolated `linux-weston-gl` (hardware Vulkan / OpenGL3) or `linux-xvfb` (Mesa `software_gl` / Lavapipe `software_vulkan`) session with host `DISPLAY`, `WAYLAND_DISPLAY`, and `WAYLAND_SOCKET` scrubbed.
+- **Linux display isolation** uses `linux-weston-gl` (hardware Vulkan or OpenGL3) or `linux-xvfb` (Mesa `software_gl` or Lavapipe `software_vulkan`). Each session clears the host display variables.
+- **macOS display isolation** uses `macos-native` with `metal` by default and `opengl3` as a fallback. Godot's window is transparent and click-through, stays out of the Dock and app switcher, and leaves the foreground app and physical cursor alone.
 - **Warm compositor reuse:** `godot_reload` with `hard_restart: true` restarts Godot against the warm virtual display without tearing down Weston/Xvfb. Weston headless launches with `--backend=headless --renderer=gl --idle-time=0 --no-config` (default `desktop-shell`; `--shell=kiosk` is intentionally avoided because Weston 14.0.2's `kiosk-shell.so` segfaults when a second Wayland client connects on warm restarts).
 - **22 MCP tools over stdio:** Full session lifecycle, live viewport resizing, Control UI & 3D scene tree inspection, 4-check layout auditing, frame/rendering performance telemetry, cropped/full PNG screenshots, read-only 3D orbit inspection, FFmpeg MP4/WebM motion clips, incremental cursor-based log reading, real input injection (including hover/tooltip checks), deterministic waits, property reads, and provenance-tagged method calls.
 - **Multi-agent `setup` & diagnostics:** Auto-discovers Godot 4, probes available display/renderer combinations (`init`, `probe`, `doctor`), and configures 17 coding agents (with JSONC support, OS-specific paths, env overrides, and `.bak` backups).
@@ -45,13 +46,15 @@ Pass installer flags with `sh -s -- --dry-run` (supports `--no-init`, `--no-setu
 
 ### Prerequisites
 
-- **Godot 4** binary (4.x)
-- **FFmpeg** binary on `PATH` (or `GODOT_RUNTIME_MCP_FFMPEG`) — optional, required only for `godot_record_video`
-- **Rust toolchain** (1.75+ / 2021 edition, only required when building from source or if no prebuilt release exists for your platform)
-- **Linux virtual display dependencies:**
-  - Fedora / RHEL: `sudo dnf install weston xorg-x11-server-Xvfb mesa-vulkan-drivers`
-  - Debian / Ubuntu: `sudo apt install weston xvfb mesa-vulkan-drivers`
-  - Arch: `sudo pacman -S weston xorg-server-xvfb vulkan-icd-loader vulkan-swrast`
+On Linux, install Godot 4 and the virtual display dependencies for your distribution.
+
+- Fedora / RHEL: `sudo dnf install weston xorg-x11-server-Xvfb mesa-vulkan-drivers`
+- Debian / Ubuntu: `sudo apt install weston xvfb mesa-vulkan-drivers`
+- Arch: `sudo pacman -S weston xorg-server-xvfb vulkan-icd-loader vulkan-swrast`
+
+On macOS, use an Apple Silicon Mac running macOS 15 or later in an Aqua GUI login session. Install the official Godot 4.8-stable `Godot.app` in `/Applications`, or set `--godot`, `GODOT_RUNTIME_MCP_GODOT`, or the config file to the bundle or its `Contents/MacOS/Godot` executable. The native backend uses Metal or OpenGL3 directly and requires no Weston, Xvfb, or Lavapipe. Vulkan and MoltenVK are outside the supported macOS renderer set. If macOS blocks a browser download, open the official app in Finder to approve it before using the CLI.
+
+Install FFmpeg on `PATH` or set `GODOT_RUNTIME_MCP_FFMPEG` to use `godot_record_video`. Source builds require a Rust toolchain and, on macOS, the Xcode command-line tools.
 
 ### Build from Source
 
@@ -81,11 +84,13 @@ npx skills add dethrandir/godot-runtime-mcp
 | --- | --- | --- |
 | `init` | Discover Godot, probe backends, write `config.toml`, and configure detected agents | `--non-interactive`, `--godot <PATH>`, `--skip-setup`, `--config <PATH>` |
 | `setup` | Install or remove the `godot-runtime-mcp` MCP entry in coding agent configs | `--agents <CSV>`, `--all`, `--dry-run`, `--uninstall`, `--binary <PATH>`, `--list` |
-| `doctor` | Inspect Godot resolution, Weston/Xvfb/Lavapipe availability, and run smoke probe | `--json`, `--skip-probe`, `--config <PATH>`, `--godot <PATH>` |
+| `doctor` | Inspect Godot resolution, platform display prerequisites, and smoke probe results | `--json`, `--skip-probe`, `--config <PATH>`, `--godot <PATH>` |
 | `probe` | Run the embedded smoke probe across backend/renderer candidates | `--all`, `--godot <PATH>`, `--json` |
 | `serve` | Start the MCP JSON-RPC server over stdio | — |
 
-Configuration is stored in your user config directory (typically `~/.config/godot-runtime-mcp/config.toml`). Godot resolution checks `--godot` -> `GODOT_RUNTIME_MCP_GODOT` -> `config.toml` -> auto-discovery (`GODOT`, `PATH`, Steam installs, Flatpak installs).
+Configuration is stored in your user config directory, typically `~/.config/godot-runtime-mcp/config.toml` on Linux or `~/Library/Application Support/godot-runtime-mcp/config.toml` on macOS. Godot resolution checks `--godot`, `GODOT_RUNTIME_MCP_GODOT`, the config file, then auto-discovery. On macOS, discovery includes `Godot*.app` bundles in `/Applications` and `~/Applications`. On Linux it includes `PATH`, Steam and Flatpak.
+
+On macOS, `doctor --json` includes the OS version, architecture, GUI session and backend in the `macos` block. `probe --all` tests `metal` and `opengl3` in that order.
 
 ### Supported Coding Agents (`setup`)
 
@@ -149,7 +154,7 @@ MCP Client (Claude, Codex, Cursor, ...)
    │  stdio JSON-RPC 2.0
    ▼
 godot-runtime-mcp (Rust)
-   ├── SessionManager ──► DisplayBackend (linux-weston-gl / linux-xvfb / win32-desktop stub)
+   ├── SessionManager ──► DisplayBackend (linux-weston-gl / linux-xvfb / macos-native / win32-desktop stub)
    ├── LogBuffer (async stdout/stderr ring buffer with seq cursors)
    └── BridgeListener (127.0.0.1 ephemeral TCP, per-session auth token)
           ▲  newline-delimited JSON-RPC
@@ -159,7 +164,7 @@ godot-runtime-mcp (Rust)
 ```
 
 - **Zero project modification:** `bridge/mcp_bridge.gd` is compiled into the Rust binary via `include_str!` and materialized into a per-session temp directory at launch. Target Godot projects never need plugin files or edits.
-- **Process-group isolation:** Virtual displays and Godot processes are launched in isolated process groups (`PR_SET_PDEATHSIG` on Linux) and gracefully terminated on `godot_stop` or server shutdown.
+- **Process-group isolation** uses `setsid` on Linux and macOS. On Linux, `PR_SET_PDEATHSIG` protects against orphaned processes. On macOS, the native window helper monitors the supervisor PID and exits if the supervisor dies. The server checks a PID marker on every macOS launch before accepting a bridge connection.
 
 ## Platform & Renderer Matrix
 
@@ -167,6 +172,7 @@ godot-runtime-mcp (Rust)
 | --- | --- | --- | --- |
 | Linux | `linux-weston-gl` | `vulkan`, `opengl3` | Supported (v1 default when available) |
 | Linux | `linux-xvfb` | `software_gl`, `software_vulkan` (Lavapipe) | Supported (v1 fallback) |
+| macOS | `macos-native` | `metal` (default), `opengl3` | Apple Silicon, macOS 15+, official Godot 4.8-stable |
 | Windows | `win32-desktop` (`Win32DesktopBackend`) | — | Planned for **v1.1** (compile-time stub returning `UnsupportedInV1` in v1) |
 
 ### Windows v1.1 Roadmap

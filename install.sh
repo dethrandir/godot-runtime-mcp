@@ -99,7 +99,8 @@ detect_target() {
             printf "aarch64-unknown-linux-gnu"
             ;;
         Darwin:x86_64)
-            printf "x86_64-apple-darwin"
+            # Intel macOS has no prebuilt release and falls back to source.
+            printf ""
             ;;
         Darwin:arm64|Darwin:aarch64)
             printf "aarch64-apple-darwin"
