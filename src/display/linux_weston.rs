@@ -186,7 +186,7 @@ impl DisplayBackend for LinuxWestonGlBackend {
         .await
     }
 
-    fn spawn_godot(
+    async fn spawn_godot(
         &self,
         cmd: &GodotCommandSpec,
         ctx: &DisplayLaunchContext,

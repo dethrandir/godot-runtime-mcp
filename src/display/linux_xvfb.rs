@@ -162,7 +162,7 @@ impl DisplayBackend for LinuxXvfbBackend {
         Ok(ctx)
     }
 
-    fn spawn_godot(
+    async fn spawn_godot(
         &self,
         cmd: &GodotCommandSpec,
         ctx: &DisplayLaunchContext,

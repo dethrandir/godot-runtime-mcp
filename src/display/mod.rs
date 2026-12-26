@@ -1,5 +1,7 @@
 pub mod linux_weston;
 pub mod linux_xvfb;
+#[cfg(target_os = "macos")]
+pub mod macos_native;
 pub mod windows_desktop;
 
 use std::path::{Path, PathBuf};
@@ -49,7 +51,7 @@ pub struct GodotCommandSpec {
 #[async_trait]
 pub trait DisplayBackend: Send + Sync {
     async fn start(&mut self, spec: &DisplaySpec) -> Result<DisplayLaunchContext>;
-    fn spawn_godot(
+    async fn spawn_godot(
         &self,
         cmd: &GodotCommandSpec,
         ctx: &DisplayLaunchContext,
@@ -244,9 +246,18 @@ pub fn create_backend(kind: BackendKind) -> Result<Box<dyn DisplayBackend>> {
                 ))
             }
         }
-        BackendKind::MacosNative => Err(McpError::UnsupportedInV1(
-            "macos-native display backend is only supported on macOS".into(),
-        )),
+        BackendKind::MacosNative => {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(Box::new(macos_native::MacosNativeBackend::new()))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err(McpError::UnsupportedInV1(
+                    "macos-native display backend is only supported on macOS".into(),
+                ))
+            }
+        }
         BackendKind::Win32Desktop => {
             #[cfg(windows)]
             {
@@ -306,6 +317,17 @@ pub(crate) fn host_display_env_remove() -> Vec<String> {
         .iter()
         .map(|s| (*s).to_string())
         .collect()
+}
+
+pub fn parse_inject_marker(contents: &str) -> Option<u32> {
+    let line = contents
+        .strip_suffix("\r\n")
+        .or_else(|| contents.strip_suffix('\n'))?;
+    let digits = line.strip_prefix("pid=")?;
+    if !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|&pid| pid > 0)
 }
 
 pub fn spawn_godot_with_context(
@@ -389,6 +411,23 @@ pub(crate) fn spawn_stderr_reader(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_parse_inject_marker() {
+        assert_eq!(parse_inject_marker("pid=4242\n"), Some(4242));
+        assert_eq!(parse_inject_marker("pid=1\r\n"), Some(1));
+        for invalid in [
+            "",
+            "pid=abc",
+            "pid=0\n",
+            "pid=+1\n",
+            "pid=1",
+            "pid=12\npid=13\n",
+            "other=1",
+        ] {
+            assert_eq!(parse_inject_marker(invalid), None, "{invalid:?}");
+        }
+    }
 
     #[test]
     fn test_macos_renderer_planning() {

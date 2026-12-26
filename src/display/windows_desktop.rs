@@ -28,7 +28,7 @@ impl DisplayBackend for Win32DesktopBackend {
         ))
     }
 
-    fn spawn_godot(
+    async fn spawn_godot(
         &self,
         _cmd: &GodotCommandSpec,
         _ctx: &DisplayLaunchContext,

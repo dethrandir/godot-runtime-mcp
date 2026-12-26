@@ -427,7 +427,7 @@ impl SessionManager {
                 xdg_dirs.as_ref(),
             );
 
-            let mut godot_child = match backend.spawn_godot(&cmd_spec, &launch_ctx) {
+            let mut godot_child = match backend.spawn_godot(&cmd_spec, &launch_ctx).await {
                 Ok(child) => child,
                 Err(err) => {
                     let _ = backend.stop().await;
@@ -902,7 +902,8 @@ async fn hard_restart_session(
 
     let mut godot_child = session
         .backend
-        .spawn_godot(&cmd_spec, &session.launch_ctx)?;
+        .spawn_godot(&cmd_spec, &session.launch_ctx)
+        .await?;
     let mut stdout_task = godot_child
         .take_stdout()
         .map(|out| session.logs.spawn_pipe_reader(out, LogStream::Stdout));
