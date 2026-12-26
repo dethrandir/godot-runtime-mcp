@@ -330,14 +330,14 @@ fn test_macos_sigkill_supervisor_quits_godot() {
 }
 
 #[tokio::test]
-async fn test_macos_injection_failure_aborts_launch_without_window() {
+async fn test_macos_failed_preflight_aborts_before_window_launch() {
     if !require_live_environment("macOS injection failure") {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
     let script = temp.path().join("fake-godot.sh");
     let pidfile = temp.path().join("pid");
-    // The interpreter is a system executable, so dyld ignores the injection.
+    // The fake command stalls during preflight even if dyld loads the library.
     std::fs::write(
         &script,
         format!(
@@ -359,7 +359,7 @@ async fn test_macos_injection_failure_aborts_launch_without_window() {
             ..LaunchOptions::default()
         })
         .await
-        .expect_err("missing injection must abort launch");
+        .expect_err("failed preflight must abort launch");
     let pid = std::fs::read_to_string(pidfile)
         .unwrap()
         .trim()
@@ -367,7 +367,7 @@ async fn test_macos_injection_failure_aborts_launch_without_window() {
         .unwrap();
     let mut godot = ProcessGuard(-(pid as i32));
     assert!(
-        matches!(err, McpError::DisplayBackend(message) if message.contains("injection handshake failed") && message.contains("Godot.app"))
+        matches!(err, McpError::DisplayBackend(message) if (message.contains("injection handshake failed") || message.contains("injection preflight")) && message.contains("Godot.app"))
     );
     assert_pid_dead(pid, Duration::from_secs(3));
     godot.0 = 0;

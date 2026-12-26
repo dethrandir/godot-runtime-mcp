@@ -228,9 +228,13 @@ mod tests {
             env_remove: Vec::new(),
             cwd: Some(temp.path().to_owned()),
         };
-        // The system shell ignores DYLD_INSERT_LIBRARIES. Supply its own args
-        // so it can record the PID of the process group the backend must reap.
+        // Hosted runners can load DYLD_INSERT_LIBRARIES even in the system
+        // shell. Disable it explicitly to simulate a missing handshake.
         let mut context = context;
+        context
+            .env_vars
+            .retain(|(name, _)| name != "DYLD_INSERT_LIBRARIES");
+        context.env_remove.push("DYLD_INSERT_LIBRARIES".into());
         context.godot_args = vec!["-c".into(), "echo $$ > child_pid; exec /bin/sleep 5".into()];
         let error = backend
             .spawn_with_ready_marker(&command, &context)
