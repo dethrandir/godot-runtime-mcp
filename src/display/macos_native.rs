@@ -101,6 +101,9 @@ impl DisplayBackend for MacosNativeBackend {
         let pid = child.id();
         let deadline = Instant::now() + self.inject_ready_timeout;
         let reason = loop {
+            // Observe exit before reading the marker. A child may publish it
+            // and exit between polls, for example after a renderer failure.
+            let status = child.try_wait();
             match std::fs::read_to_string(&marker) {
                 Ok(contents) if pid.is_some() && parse_inject_marker(&contents) == pid => {
                     return Ok(child)
@@ -109,7 +112,7 @@ impl DisplayBackend for MacosNativeBackend {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => break format!("cannot read marker: {error}"),
             }
-            match child.try_wait() {
+            match status {
                 Ok(Some(status)) => break format!("Godot exited with {status}"),
                 Err(error) => break format!("cannot check Godot process: {error}"),
                 Ok(None) => {}

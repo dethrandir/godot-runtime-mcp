@@ -959,6 +959,13 @@ fn attach_evidence_class(method: &str, mutates_state: bool, result: &mut Value) 
     }
 }
 
+fn macos_renderer_matches(expected: &str, actual: &str) -> bool {
+    matches!(
+        (expected, actual),
+        ("metal", "metal") | ("opengl3", "opengl3" | "opengl3_angle")
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn await_hello_or_exit(
     listener: BridgeListener,
@@ -973,7 +980,26 @@ async fn await_hello_or_exit(
     tokio::select! {
         hello_res = listener.accept_hello(timeout) => {
             match hello_res {
-                Ok((client, hello)) => Ok((client, hello)),
+                Ok((client, hello)) => {
+                    if launch_ctx.backend_name == BackendKind::MacosNative.as_str()
+                        && !macos_renderer_matches(&launch_ctx.effective_renderer, &hello.rendering_driver)
+                    {
+                        let reason = format!(
+                            "macOS requested '{}' but Godot started with renderer '{}'",
+                            launch_ctx.effective_renderer, hello.rendering_driver,
+                        );
+                        drop(client);
+                        let _ = godot_child.terminate_group(FORCE_KILL_GRACE).await;
+                        drain_task(stdout_task).await;
+                        drain_task(stderr_task).await;
+                        let _ = backend.stop().await;
+                        return Err(LaunchAttemptFailure::DisplayOrWsi {
+                            err: McpError::DisplayBackend(reason.clone()),
+                            reason,
+                        });
+                    }
+                    Ok((client, hello))
+                }
                 Err(err) => {
                     let _ = godot_child.terminate_group(FORCE_KILL_GRACE).await;
                     drain_task(stdout_task).await;
@@ -1414,6 +1440,9 @@ fn is_wsi_or_display_text(godot_logs: &str, compositor_stderr: &str) -> bool {
         "unable to create vulkan",
         "failed to create egl",
         "failed to initialize egl",
+        "could not initialize metal",
+        "failed to initialize metal",
+        "metal is not supported",
         "failed to create wayland",
         "could not connect to wayland",
         "couldn't connect to wayland",
@@ -1500,6 +1529,17 @@ fn parse_u32_pair(val: Option<&Value>) -> Option<[u32; 2]> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn test_macos_hello_rejects_implicit_renderer_downgrades() {
+        assert!(macos_renderer_matches("metal", "metal"));
+        assert!(macos_renderer_matches("opengl3", "opengl3"));
+        assert!(macos_renderer_matches("opengl3", "opengl3_angle"));
+        assert!(!macos_renderer_matches("metal", "vulkan"));
+        assert!(!macos_renderer_matches("metal", "opengl3"));
+        assert!(!macos_renderer_matches("opengl3", "metal"));
+        assert!(!macos_renderer_matches("vulkan", "vulkan"));
+    }
 
     #[test]
     fn test_godot_command_sets_parent_pid_and_optional_home() {

@@ -13,9 +13,7 @@ use godot_runtime_mcp::config::{
 use godot_runtime_mcp::config::{RendererMode, Resolution};
 use godot_runtime_mcp::session::{LaunchOptions, SessionManager};
 use godot_runtime_mcp::McpError;
-use serde_json::json;
-#[cfg(target_os = "linux")]
-use serde_json::Value;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 #[cfg(target_os = "linux")]
